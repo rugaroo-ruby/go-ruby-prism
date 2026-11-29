@@ -12,6 +12,8 @@ const (
 	SyntaxVersionLatest SyntaxVersion = iota
 	SyntaxVersionV3_3
 	SyntaxVersionV3_4
+	SyntaxVersionV4_0 // also 3.5
+	SyntaxVersionV4_1
 )
 
 type CommandLine int
@@ -103,6 +105,12 @@ func serializeParserOptions(
 		output.WriteByte(0)
 	}
 
+	// freeze: the tree is not frozen, a Ruby-only notion
+	output.WriteByte(0)
+
+	// attach_comments: comment attachments are not exposed
+	output.WriteByte(0)
+
 	// scopes
 	if _, err := output.Write(serializeInt(len(scopes))); err != nil {
 		return nil, fmt.Errorf("failed to serialize scopes length: %w", err)
@@ -111,6 +119,8 @@ func serializeParserOptions(
 		if _, err := output.Write(serializeInt(len(scope))); err != nil {
 			return nil, fmt.Errorf("failed to serialize scope length: %w", err)
 		}
+		// forwarding parameters (*, **, &, ...) the scope declares: none
+		output.WriteByte(0)
 		for _, local := range scope {
 			if _, err := output.Write(serializeInt(len(local))); err != nil {
 				return nil, fmt.Errorf("failed to serialize local length: %w", err)

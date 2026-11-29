@@ -193,6 +193,9 @@ type Visitor interface {
 	// VisitEnsureNode visits a EnsureNode node.
 	VisitEnsureNode(node *EnsureNode)
 
+	// VisitErrorRecoveryNode visits a ErrorRecoveryNode node.
+	VisitErrorRecoveryNode(node *ErrorRecoveryNode)
+
 	// VisitFalseNode visits a FalseNode node.
 	VisitFalseNode(node *FalseNode)
 
@@ -349,9 +352,6 @@ type Visitor interface {
 	// VisitMatchWriteNode visits a MatchWriteNode node.
 	VisitMatchWriteNode(node *MatchWriteNode)
 
-	// VisitMissingNode visits a MissingNode node.
-	VisitMissingNode(node *MissingNode)
-
 	// VisitModuleNode visits a ModuleNode node.
 	VisitModuleNode(node *ModuleNode)
 
@@ -366,6 +366,9 @@ type Visitor interface {
 
 	// VisitNilNode visits a NilNode node.
 	VisitNilNode(node *NilNode)
+
+	// VisitNoBlockParameterNode visits a NoBlockParameterNode node.
+	VisitNoBlockParameterNode(node *NoBlockParameterNode)
 
 	// VisitNoKeywordsParameterNode visits a NoKeywordsParameterNode node.
 	VisitNoKeywordsParameterNode(node *NoKeywordsParameterNode)
@@ -774,6 +777,11 @@ func (v *DefaultVisitor) VisitEnsureNode(node *EnsureNode) {
 	v.VisitChildNodes(node)
 }
 
+// VisitErrorRecoveryNode visits a ErrorRecoveryNode node.
+func (v *DefaultVisitor) VisitErrorRecoveryNode(node *ErrorRecoveryNode) {
+	v.VisitChildNodes(node)
+}
+
 // VisitFalseNode visits a FalseNode node.
 func (v *DefaultVisitor) VisitFalseNode(node *FalseNode) {
 	v.VisitChildNodes(node)
@@ -1034,11 +1042,6 @@ func (v *DefaultVisitor) VisitMatchWriteNode(node *MatchWriteNode) {
 	v.VisitChildNodes(node)
 }
 
-// VisitMissingNode visits a MissingNode node.
-func (v *DefaultVisitor) VisitMissingNode(node *MissingNode) {
-	v.VisitChildNodes(node)
-}
-
 // VisitModuleNode visits a ModuleNode node.
 func (v *DefaultVisitor) VisitModuleNode(node *ModuleNode) {
 	v.VisitChildNodes(node)
@@ -1061,6 +1064,11 @@ func (v *DefaultVisitor) VisitNextNode(node *NextNode) {
 
 // VisitNilNode visits a NilNode node.
 func (v *DefaultVisitor) VisitNilNode(node *NilNode) {
+	v.VisitChildNodes(node)
+}
+
+// VisitNoBlockParameterNode visits a NoBlockParameterNode node.
+func (v *DefaultVisitor) VisitNoBlockParameterNode(node *NoBlockParameterNode) {
 	v.VisitChildNodes(node)
 }
 

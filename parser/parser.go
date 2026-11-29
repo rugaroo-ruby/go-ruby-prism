@@ -7,7 +7,7 @@ import (
 	"runtime"
 	"sync"
 
-	"github.com/danielgatis/go-ruby-prism/wasm"
+	"github.com/jtarchie/go-ruby-prism/wasm"
 )
 
 // Parser parses Ruby source into a syntax tree.
@@ -268,28 +268,11 @@ func (p *Parser) parseWith(ctx context.Context, instance *wasm.Runtime, source [
 	}
 
 	// call the serialize parse function
-	bufferSizeOf, err := instance.BufferSizeOf(ctx)
-	p.logger.Debug("bufferSizeOf: %v", bufferSizeOf)
-
-	if err != nil {
-		return nil, fmt.Errorf("failed to get the buffer size: %w", err)
-	}
-
-	bufferPtr, err := instance.Calloc(ctx, bufferSizeOf, 1)
+	bufferPtr, err := instance.BufferNew(ctx)
 	p.logger.Debug("bufferPtr: %v", bufferPtr)
 
 	if err != nil {
-		return nil, fmt.Errorf("failed to get the buffer ptr: %w", err)
-	}
-
-	if err := instance.BufferInit(ctx, bufferPtr); err != nil {
-		// pm_buffer_init failed, so there is no internal value to clean up.
-		// Release the struct allocation directly.
-		if freeErr := instance.Free(ctx, bufferPtr); freeErr != nil {
-			p.logger.Debug("failed to free buffer ptr after failed init: %v", freeErr)
-		}
-
-		return nil, fmt.Errorf("failed to init the buffer: %w", err)
+		return nil, fmt.Errorf("failed to allocate the buffer: %w", err)
 	}
 
 	// pm_buffer_free releases both the internal value and the pm_buffer_t

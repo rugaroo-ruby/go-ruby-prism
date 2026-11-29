@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/danielgatis/go-ruby-prism/parser"
+	"github.com/jtarchie/go-ruby-prism/parser"
 )
 
 var _ parser.Visitor = (*visitor)(nil)

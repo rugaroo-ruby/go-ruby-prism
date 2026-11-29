@@ -53,11 +53,10 @@ func (f *ModFunc) Call(ctx context.Context, params ...uint64) (uint64, error) {
 type Runtime struct {
 	runtime             wazero.Runtime
 	mem                 *Memory
-	modCalloc           *ModFunc
+	modMalloc           *ModFunc
 	modFree             *ModFunc
 	modPmSerializeParse *ModFunc
-	modPmBufferInit     *ModFunc
-	modPmBufferSizeof   *ModFunc
+	modPmBufferNew      *ModFunc
 	modPmBufferValue    *ModFunc
 	modPmBufferLength   *ModFunc
 	modPmBufferFree     *ModFunc
@@ -80,7 +79,14 @@ func NewRuntimeWithConfig(ctx context.Context, config wazero.RuntimeConfig) (*Ru
 	}
 
 	wasi_snapshot_preview1.MustInstantiate(ctx, runtime)
-	mod, err := runtime.Instantiate(ctx, prismWasm)
+
+	compiled, err := runtime.CompileModule(ctx, prismWasm)
+	if err != nil {
+		return nil, fmt.Errorf("failed to compile prism: %w", err)
+	}
+
+	// prism.wasm is a WASI reactor: _initialize runs its constructors before any export is called.
+	mod, err := runtime.InstantiateModule(ctx, compiled, wazero.NewModuleConfig().WithStartFunctions("_initialize"))
 	if err != nil {
 		return nil, fmt.Errorf("failed to instantiate prism: %w", err)
 	}
@@ -88,15 +94,19 @@ func NewRuntimeWithConfig(ctx context.Context, config wazero.RuntimeConfig) (*Ru
 	return &Runtime{
 		runtime:             runtime,
 		mem:                 NewMemory(mod.Memory()),
-		modCalloc:           NewModFunc(mod, "calloc"),
+		modMalloc:           NewModFunc(mod, "malloc"),
 		modFree:             NewModFunc(mod, "free"),
 		modPmSerializeParse: NewModFunc(mod, "pm_serialize_parse"),
-		modPmBufferInit:     NewModFunc(mod, "pm_buffer_init"),
-		modPmBufferSizeof:   NewModFunc(mod, "pm_buffer_sizeof"),
+		modPmBufferNew:      NewModFunc(mod, "pm_buffer_new"),
 		modPmBufferValue:    NewModFunc(mod, "pm_buffer_value"),
 		modPmBufferLength:   NewModFunc(mod, "pm_buffer_length"),
 		modPmBufferFree:     NewModFunc(mod, "pm_buffer_free"),
 	}, nil
+}
+
+// Bytes returns prism.wasm, for a host that runs the same module itself (rugaroo's compiled programs embed it).
+func Bytes() []byte {
+	return append([]byte(nil), prismWasm...)
 }
 
 func (r *Runtime) Close(ctx context.Context) error {
@@ -107,8 +117,23 @@ func (r *Runtime) Close(ctx context.Context) error {
 	return nil
 }
 
+// Calloc is malloc plus zeroing: prism 2's wasm exports malloc but not calloc.
 func (r *Runtime) Calloc(ctx context.Context, size uint64, count uint64) (uint64, error) {
-	return r.modCalloc.Call(ctx, size, count)
+	n := size * count
+	ptr, err := r.modMalloc.Call(ctx, n)
+	if err != nil {
+		return 0, err
+	}
+
+	if ptr == 0 {
+		return 0, fmt.Errorf("failed to allocate %d bytes", n)
+	}
+
+	if !r.mem.Write(ptr, make([]byte, n)) {
+		return 0, fmt.Errorf("failed to zero %d bytes", n)
+	}
+
+	return ptr, nil
 }
 
 func (r *Runtime) Free(ctx context.Context, ptr uint64) error {
@@ -119,17 +144,18 @@ func (r *Runtime) Free(ctx context.Context, ptr uint64) error {
 	return nil
 }
 
-func (r *Runtime) BufferSizeOf(ctx context.Context) (uint64, error) {
-	return r.modPmBufferSizeof.Call(ctx)
-}
-
-func (r *Runtime) BufferInit(ctx context.Context, bufferPtr uint64) error {
-	_, err := r.modPmBufferInit.Call(ctx, bufferPtr)
+// BufferNew allocates and initializes a pm_buffer_t; pm_buffer_free releases it.
+func (r *Runtime) BufferNew(ctx context.Context) (uint64, error) {
+	ptr, err := r.modPmBufferNew.Call(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to init the buffer: %w", err)
+		return 0, err
 	}
 
-	return nil
+	if ptr == 0 {
+		return 0, fmt.Errorf("failed to allocate a buffer")
+	}
+
+	return ptr, nil
 }
 
 func (r *Runtime) BufferValue(ctx context.Context, bufferPtr uint64) (uint64, error) {

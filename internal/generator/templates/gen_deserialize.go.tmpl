@@ -51,6 +51,7 @@ type ParseResult struct {
 	DataLoc       *Location       `json:"dataLoc"`
 	Errors        []ParseError    `json:"errors"`
 	Warnings      []ParseWarning  `json:"warnings"`
+	Continuable   bool            `json:"continuable"`
 }
 
 // SerializationBuffer handles reading from the serialized binary format.
@@ -146,33 +147,16 @@ func (b *SerializationBuffer) ReadOptionalLocation() *Location {
 
 // ReadStringField reads a string field with encoding flags.
 func (b *SerializationBuffer) ReadStringField(flags uint32) RubyString {
-	stringType := b.ReadRawByte()
-
-	switch stringType {
-	case 1:
-		startOffset := b.ReadVarInt()
-		length := b.ReadVarInt()
-		return b.decodeString(b.source[startOffset:startOffset+length], flags)
-	case 2:
-		length := b.ReadVarInt()
-		return b.decodeString(b.ReadRawBytes(length), flags)
-	default:
-		panic(fmt.Sprintf("Unknown serialized string type: %d", stringType))
-	}
+	return b.decodeString(b.ReadRawBytes(b.ReadVarInt()), flags)
 }
 
-// ScanConstant scans a constant from the constant pool.
+// ScanConstant scans a constant from the constant pool, whose bytes are always in the serialized buffer.
 func (b *SerializationBuffer) ScanConstant(constantPoolOffset int, constantIndex int) string {
 	offset := constantPoolOffset + constantIndex*8
 	startOffset := int(b.scanUint32(offset))
 	length := int(b.scanUint32(offset + 4))
 
-	if startOffset&(1<<31) != 0 {
-		startOffset &= (1 << 31) - 1
-		return string(b.array[startOffset : startOffset+length])
-	} else {
-		return string(b.source[startOffset : startOffset+length])
-	}
+	return string(b.array[startOffset : startOffset+length])
 }
 
 // ReadDouble reads a double-precision floating point number.
@@ -263,6 +247,9 @@ func Deserialize(source, array []byte) (*ParseResult, error) {
 	// Skip start line
 	buffer.ReadVarInt()
 
+	// Skip the source's 8-byte checksum
+	buffer.ReadRawBytes(8)
+
 	// Skip line offsets
 	lineOffsetsCount := buffer.ReadVarInt()
 	for i := 0; i < lineOffsetsCount; i++ {
@@ -276,6 +263,15 @@ func Deserialize(source, array []byte) (*ParseResult, error) {
 		comments[i] = Comment{
 			Type:     buffer.ReadVarInt(),
 			Location: buffer.ReadLocation(),
+		}
+	}
+
+	// Skip the comments attached to each node: a node id, then its comments' indices
+	for count := buffer.ReadVarInt(); count > 0; count-- {
+		buffer.ReadVarInt()
+
+		for length := buffer.ReadVarInt(); length > 0; length-- {
+			buffer.ReadVarInt()
 		}
 	}
 
@@ -342,15 +338,16 @@ func Deserialize(source, array []byte) (*ParseResult, error) {
 		}
 	}
 
+	continuable := buffer.ReadRawByte() != 0
+
 	constantPoolOffset := int(buffer.ReadUint32())
 	constantsCount := buffer.ReadVarInt()
 	constants := make([]*string, constantsCount)
 
-	readRequiredNode := func() Node {
-		return readRequiredNodeImpl(buffer, constants, constantPoolOffset)
+	value, ok := readNodes(buffer, constants, constantPoolOffset).(*ProgramNode)
+	if !ok {
+		return nil, fmt.Errorf("invalid serialization (the root is not a program)")
 	}
-
-	value := readRequiredNode().(*ProgramNode)
 
 	return &ParseResult{
 		Value:         value,
@@ -359,24 +356,29 @@ func Deserialize(source, array []byte) (*ParseResult, error) {
 		DataLoc:       dataLoc,
 		Errors:        errors,
 		Warnings:      warnings,
+		Continuable:   continuable,
 	}, nil
 }
 
-func readRequiredNodeImpl(buffer *SerializationBuffer, constants []*string, constantPoolOffset int) Node {
-	nodeType := buffer.ReadRawByte()
-	nodeID := buffer.ReadVarInt()
-	location := buffer.ReadLocation()
+// lazyMarker precedes the child subtrees of a node with a lazily loadable field (DefNode's body), followed by two uint32 byte lengths.
+const lazyMarker = 0xFF
 
-	readRequiredNode := func() Node {
-		return readRequiredNodeImpl(buffer, constants, constantPoolOffset)
+// readNodes reads the nodes serialized before the constant pool and returns the root. Nodes are serialized in post-order, so a node's children are the topmost values on the stack, in field order, when its record is read.
+func readNodes(buffer *SerializationBuffer, constants []*string, constantPoolOffset int) Node {
+	stack := []Node{}
+
+	pop := func() Node {
+		n := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		return n
 	}
 
-	readOptionalNode := func() Node {
-		if buffer.ReadRawByte() != 0 {
-			buffer.index--
-			return readRequiredNode()
-		}
-		return nil
+	popList := func(size int) []Node {
+		start := len(stack) - size
+		nodes := make([]Node, size)
+		copy(nodes, stack[start:])
+		stack = stack[:start]
+		return nodes
 	}
 
 	scanConstant := func(constantIndex int) string {
@@ -406,13 +408,10 @@ func readRequiredNodeImpl(buffer *SerializationBuffer, constants []*string, cons
 
 		firstWord := uint64(buffer.ReadVarInt())
 		if length == 1 {
-			if negative && firstWord >= 0x80000000 {
+			if negative {
 				return -int64(firstWord)
-			} else if negative {
-				return -int64(firstWord)
-			} else {
-				return int64(firstWord)
 			}
+			return int64(firstWord)
 		}
 
 		result := big.NewInt(0).SetUint64(firstWord)
@@ -428,14 +427,30 @@ func readRequiredNodeImpl(buffer *SerializationBuffer, constants []*string, cons
 		return result.Int64()
 	}
 
-	var flags uint32
+	for buffer.index < constantPoolOffset {
+		nodeType := buffer.ReadRawByte()
 
-	switch nodeType {
-{{range $index, $node := .Nodes}}	case {{inc $index}}:
-{{if $node.NeedsSerializedLength}}		buffer.ReadUint32() // skip serialized length
-{{end}}		flags = uint32(buffer.ReadVarInt())
-		return New{{$node.Name}}(nodeID, location, flags{{range $node.Fields}}, {{.ReadExpr}}{{end}})
-{{end}}	default:
-		panic(fmt.Sprintf("Unknown node type: %d", nodeType))
+		switch nodeType {
+		case 0:
+			stack = append(stack, nil)
+		case lazyMarker:
+			buffer.ReadRawBytes(8)
+{{range $index, $node := .Nodes}}		case {{inc $index}}:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+{{range $node.Fields}}{{if .IsList}}			{{.Local}}Size := buffer.ReadVarInt()
+{{else if not .IsChild}}			{{.Local}} := {{.ReadExpr}}
+{{end}}{{end}}{{range $node.ChildFieldsReversed}}			{{.Local}} := {{.PopExpr}}
+{{end}}			stack = append(stack, New{{$node.Name}}(nodeID, location, flags{{range $node.Fields}}, {{.Local}}{{end}}))
+{{end}}		default:
+			panic(fmt.Sprintf("Unknown node type: %d", nodeType))
+		}
 	}
+
+	if buffer.index != constantPoolOffset || len(stack) != 1 {
+		panic("expected the serialized nodes to end at the constant pool with exactly one root")
+	}
+
+	return stack[0]
 }

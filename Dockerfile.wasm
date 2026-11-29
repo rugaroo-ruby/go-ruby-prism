@@ -1,23 +1,28 @@
-# Builds prism.wasm from the pinned prism submodule.
+# Builds prism.wasm from the released prism gem's C sources.
 #
-# The build needs Ruby (prism generates its own C sources with rake) and the
-# WASI SDK toolchain. Keeping both in an image means contributors do not have
-# to install either, and the resulting binary does not depend on which host
-# built it.
+# The gem ships the C sources prism generates from config.yml, so the build
+# needs neither Ruby nor `rake templates`: only the WASI SDK and make. The gem
+# is pinned by sha256 and the base image by digest, so two builds give the
+# same bytes. Keep PRISM_VERSION in step with the prism submodule, which the Go
+# generator reads config.yml and version.h from.
+#
 # Alpine is not usable here: the WASI SDK ships glibc-linked binaries, and its
 # clang aborts under musl even with gcompat installed. slim is the smallest
 # glibc base that works.
-FROM ruby:3.4-slim-bookworm AS build
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS build
 
+ARG PRISM_VERSION=2.1.0
+ARG PRISM_GEM_SHA256=1c0a7c6dea0e93183390fb123f007564dbe663198e2f86ad87204151147601f3
 ARG WASI_SDK_VERSION=25
 ARG WASI_SDK_RELEASE=25.0
 
-# build-essential compiles the native extensions in prism's Gemfile; the wasm
-# itself is built by the WASI SDK's own clang.
+# prism's own `make wasm` exports only what its JavaScript package calls. This
+# list adds what the Go parser calls and the rest of prism's serialize API, so
+# other hosts (rugaroo's compiled programs) can run the same module.
+ARG WASM_EXPORTS=malloc,free,pm_version,pm_buffer_new,pm_buffer_value,pm_buffer_length,pm_buffer_free,pm_serialize_parse,pm_serialize_lex,pm_serialize_parse_comments,pm_serialize_parse_lex,pm_serialize_parse_success_p,pm_string_query_local,pm_string_query_constant,pm_string_query_method_name,pm_string_query_keyword
+
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        build-essential curl make ca-certificates \
-        libyaml-dev pkg-config \
+    && apt-get install -y --no-install-recommends curl make ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 # The WASI SDK ships per-architecture tarballs, so pick the one matching the
@@ -34,20 +39,15 @@ RUN case "${TARGETARCH}" in \
     && tar xzf /tmp/wasi-sdk.tar.gz -C /opt/wasi-sdk --strip-components=1 \
     && rm /tmp/wasi-sdk.tar.gz
 
-WORKDIR /prism
+# A .gem is a tar holding data.tar.gz; the platform "ruby" gem has the sources.
+RUN curl -fsSL -o /tmp/prism.gem "https://rubygems.org/downloads/prism-${PRISM_VERSION}.gem" \
+    && echo "${PRISM_GEM_SHA256}  /tmp/prism.gem" | sha256sum -c - \
+    && mkdir -p /prism/javascript/src \
+    && tar -xOf /tmp/prism.gem data.tar.gz | tar -xzf - -C /prism \
+    && rm /tmp/prism.gem
 
-# The Gemfile uses `gemspec`, so the gemspec and the version it reads have to
-# be present before bundler can resolve anything.
-COPY prism/Gemfile prism/Gemfile.lock prism/*.gemspec ./
-COPY prism/include/prism/version.h ./include/prism/version.h
-RUN bundle install
-
-COPY prism/ ./
-
-# templates generates prism's C sources from config.yml; wasm then compiles
-# them against the WASI sysroot.
-RUN bundle exec rake templates \
-    && make wasm WASI_SDK_PATH=/opt/wasi-sdk
+RUN make -C /prism wasm SOEXT=so WASI_SDK_PATH=/opt/wasi-sdk \
+        "WASM_EXPORTS=-Wl,--export=$(echo "${WASM_EXPORTS}" | sed 's/,/,--export=/g')"
 
 # The final image only has to hand back the built module, so nothing from the
 # toolchain is carried over. scratch keeps it down to the wasm itself.

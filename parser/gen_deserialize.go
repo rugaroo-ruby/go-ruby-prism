@@ -15,8 +15,8 @@ import (
 )
 
 const (
-	majorVersion = 1
-	minorVersion = 9
+	majorVersion = 2
+	minorVersion = 1
 	patchVersion = 0
 )
 
@@ -56,6 +56,7 @@ type ParseResult struct {
 	DataLoc       *Location      `json:"dataLoc"`
 	Errors        []ParseError   `json:"errors"`
 	Warnings      []ParseWarning `json:"warnings"`
+	Continuable   bool           `json:"continuable"`
 }
 
 // SerializationBuffer handles reading from the serialized binary format.
@@ -151,33 +152,16 @@ func (b *SerializationBuffer) ReadOptionalLocation() *Location {
 
 // ReadStringField reads a string field with encoding flags.
 func (b *SerializationBuffer) ReadStringField(flags uint32) RubyString {
-	stringType := b.ReadRawByte()
-
-	switch stringType {
-	case 1:
-		startOffset := b.ReadVarInt()
-		length := b.ReadVarInt()
-		return b.decodeString(b.source[startOffset:startOffset+length], flags)
-	case 2:
-		length := b.ReadVarInt()
-		return b.decodeString(b.ReadRawBytes(length), flags)
-	default:
-		panic(fmt.Sprintf("Unknown serialized string type: %d", stringType))
-	}
+	return b.decodeString(b.ReadRawBytes(b.ReadVarInt()), flags)
 }
 
-// ScanConstant scans a constant from the constant pool.
+// ScanConstant scans a constant from the constant pool, whose bytes are always in the serialized buffer.
 func (b *SerializationBuffer) ScanConstant(constantPoolOffset int, constantIndex int) string {
 	offset := constantPoolOffset + constantIndex*8
 	startOffset := int(b.scanUint32(offset))
 	length := int(b.scanUint32(offset + 4))
 
-	if startOffset&(1<<31) != 0 {
-		startOffset &= (1 << 31) - 1
-		return string(b.array[startOffset : startOffset+length])
-	} else {
-		return string(b.source[startOffset : startOffset+length])
-	}
+	return string(b.array[startOffset : startOffset+length])
 }
 
 // ReadDouble reads a double-precision floating point number.
@@ -237,7 +221,6 @@ var errorTypes = []string{
 	"argument_after_block",
 	"argument_after_forwarding_ellipses",
 	"argument_bare_hash",
-	"argument_block_forwarding",
 	"argument_block_multi",
 	"argument_conflict_ampersand",
 	"argument_conflict_star",
@@ -249,6 +232,8 @@ var errorTypes = []string{
 	"argument_forwarding_unbound",
 	"argument_no_forwarding_ampersand",
 	"argument_no_forwarding_ellipses",
+	"argument_no_forwarding_ellipses_lambda",
+	"argument_no_forwarding_ellipses_block",
 	"argument_no_forwarding_star",
 	"argument_no_forwarding_star_star",
 	"argument_splat_after_assoc_splat",
@@ -294,6 +279,7 @@ var errorTypes = []string{
 	"def_endless",
 	"def_endless_parameters",
 	"def_endless_setter",
+	"def_endless_do_block",
 	"def_name",
 	"def_params_term",
 	"def_params_term_paren",
@@ -327,7 +313,6 @@ var errorTypes = []string{
 	"expect_expression_after_lparen",
 	"expect_expression_after_operator",
 	"expect_expression_after_pipepipeeq",
-	"expect_expression_after_question",
 	"expect_expression_after_splat",
 	"expect_expression_after_splat_hash",
 	"expect_expression_after_star",
@@ -477,7 +462,9 @@ var errorTypes = []string{
 	"pattern_term_paren",
 	"pipepipeeq_multi_assign",
 	"regexp_encoding_option_mismatch",
+	"regexp_escaped_non_ascii_in_utf8",
 	"regexp_incompat_char_encoding",
+	"regexp_invalid_char_property",
 	"regexp_invalid_unicode_range",
 	"regexp_non_escaped_mbc",
 	"regexp_parse_error",
@@ -588,6 +575,9 @@ func Deserialize(source, array []byte) (*ParseResult, error) {
 	// Skip start line
 	buffer.ReadVarInt()
 
+	// Skip the source's 8-byte checksum
+	buffer.ReadRawBytes(8)
+
 	// Skip line offsets
 	lineOffsetsCount := buffer.ReadVarInt()
 	for i := 0; i < lineOffsetsCount; i++ {
@@ -601,6 +591,15 @@ func Deserialize(source, array []byte) (*ParseResult, error) {
 		comments[i] = Comment{
 			Type:     buffer.ReadVarInt(),
 			Location: buffer.ReadLocation(),
+		}
+	}
+
+	// Skip the comments attached to each node: a node id, then its comments' indices
+	for count := buffer.ReadVarInt(); count > 0; count-- {
+		buffer.ReadVarInt()
+
+		for length := buffer.ReadVarInt(); length > 0; length-- {
+			buffer.ReadVarInt()
 		}
 	}
 
@@ -667,15 +666,16 @@ func Deserialize(source, array []byte) (*ParseResult, error) {
 		}
 	}
 
+	continuable := buffer.ReadRawByte() != 0
+
 	constantPoolOffset := int(buffer.ReadUint32())
 	constantsCount := buffer.ReadVarInt()
 	constants := make([]*string, constantsCount)
 
-	readRequiredNode := func() Node {
-		return readRequiredNodeImpl(buffer, constants, constantPoolOffset)
+	value, ok := readNodes(buffer, constants, constantPoolOffset).(*ProgramNode)
+	if !ok {
+		return nil, fmt.Errorf("invalid serialization (the root is not a program)")
 	}
-
-	value := readRequiredNode().(*ProgramNode)
 
 	return &ParseResult{
 		Value:         value,
@@ -684,24 +684,29 @@ func Deserialize(source, array []byte) (*ParseResult, error) {
 		DataLoc:       dataLoc,
 		Errors:        errors,
 		Warnings:      warnings,
+		Continuable:   continuable,
 	}, nil
 }
 
-func readRequiredNodeImpl(buffer *SerializationBuffer, constants []*string, constantPoolOffset int) Node {
-	nodeType := buffer.ReadRawByte()
-	nodeID := buffer.ReadVarInt()
-	location := buffer.ReadLocation()
+// lazyMarker precedes the child subtrees of a node with a lazily loadable field (DefNode's body), followed by two uint32 byte lengths.
+const lazyMarker = 0xFF
 
-	readRequiredNode := func() Node {
-		return readRequiredNodeImpl(buffer, constants, constantPoolOffset)
+// readNodes reads the nodes serialized before the constant pool and returns the root. Nodes are serialized in post-order, so a node's children are the topmost values on the stack, in field order, when its record is read.
+func readNodes(buffer *SerializationBuffer, constants []*string, constantPoolOffset int) Node {
+	stack := []Node{}
+
+	pop := func() Node {
+		n := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		return n
 	}
 
-	readOptionalNode := func() Node {
-		if buffer.ReadRawByte() != 0 {
-			buffer.index--
-			return readRequiredNode()
-		}
-		return nil
+	popList := func(size int) []Node {
+		start := len(stack) - size
+		nodes := make([]Node, size)
+		copy(nodes, stack[start:])
+		stack = stack[:start]
+		return nodes
 	}
 
 	scanConstant := func(constantIndex int) string {
@@ -731,13 +736,10 @@ func readRequiredNodeImpl(buffer *SerializationBuffer, constants []*string, cons
 
 		firstWord := uint64(buffer.ReadVarInt())
 		if length == 1 {
-			if negative && firstWord >= 0x80000000 {
+			if negative {
 				return -int64(firstWord)
-			} else if negative {
-				return -int64(firstWord)
-			} else {
-				return int64(firstWord)
 			}
+			return int64(firstWord)
 		}
 
 		result := big.NewInt(0).SetUint64(firstWord)
@@ -753,1121 +755,1367 @@ func readRequiredNodeImpl(buffer *SerializationBuffer, constants []*string, cons
 		return result.Int64()
 	}
 
-	var flags uint32
+	for buffer.index < constantPoolOffset {
+		nodeType := buffer.ReadRawByte()
 
-	switch nodeType {
-	case 1:
-		flags = uint32(buffer.ReadVarInt())
-		return NewAliasGlobalVariableNode(nodeID, location, flags, readRequiredNode(), readRequiredNode(), buffer.ReadLocation())
-	case 2:
-		flags = uint32(buffer.ReadVarInt())
-		return NewAliasMethodNode(nodeID, location, flags, readRequiredNode(), readRequiredNode(), buffer.ReadLocation())
-	case 3:
-		flags = uint32(buffer.ReadVarInt())
-		return NewAlternationPatternNode(nodeID, location, flags, readRequiredNode(), readRequiredNode(), buffer.ReadLocation())
-	case 4:
-		flags = uint32(buffer.ReadVarInt())
-		return NewAndNode(nodeID, location, flags, readRequiredNode(), readRequiredNode(), buffer.ReadLocation())
-	case 5:
-		flags = uint32(buffer.ReadVarInt())
-		return NewArgumentsNode(nodeID, location, flags, func() []Node {
-			count := buffer.ReadVarInt()
-			nodes := make([]Node, count)
-			for i := 0; i < count; i++ {
-				nodes[i] = readRequiredNode()
-			}
-			return nodes
-		}())
-	case 6:
-		flags = uint32(buffer.ReadVarInt())
-		return NewArrayNode(nodeID, location, flags, func() []Node {
-			count := buffer.ReadVarInt()
-			nodes := make([]Node, count)
-			for i := 0; i < count; i++ {
-				nodes[i] = readRequiredNode()
-			}
-			return nodes
-		}(), buffer.ReadOptionalLocation(), buffer.ReadOptionalLocation())
-	case 7:
-		flags = uint32(buffer.ReadVarInt())
-		return NewArrayPatternNode(nodeID, location, flags, func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), func() []Node {
-			count := buffer.ReadVarInt()
-			nodes := make([]Node, count)
-			for i := 0; i < count; i++ {
-				nodes[i] = readRequiredNode()
-			}
-			return nodes
-		}(), func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), func() []Node {
-			count := buffer.ReadVarInt()
-			nodes := make([]Node, count)
-			for i := 0; i < count; i++ {
-				nodes[i] = readRequiredNode()
-			}
-			return nodes
-		}(), buffer.ReadOptionalLocation(), buffer.ReadOptionalLocation())
-	case 8:
-		flags = uint32(buffer.ReadVarInt())
-		return NewAssocNode(nodeID, location, flags, readRequiredNode(), readRequiredNode(), buffer.ReadOptionalLocation())
-	case 9:
-		flags = uint32(buffer.ReadVarInt())
-		return NewAssocSplatNode(nodeID, location, flags, func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), buffer.ReadLocation())
-	case 10:
-		flags = uint32(buffer.ReadVarInt())
-		return NewBackReferenceReadNode(nodeID, location, flags, readRequiredConstant())
-	case 11:
-		flags = uint32(buffer.ReadVarInt())
-		return NewBeginNode(nodeID, location, flags, buffer.ReadOptionalLocation(), func() *StatementsNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*StatementsNode)
-			}
-			return nil
-		}(), func() *RescueNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*RescueNode)
-			}
-			return nil
-		}(), func() *ElseNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*ElseNode)
-			}
-			return nil
-		}(), func() *EnsureNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*EnsureNode)
-			}
-			return nil
-		}(), buffer.ReadOptionalLocation())
-	case 12:
-		flags = uint32(buffer.ReadVarInt())
-		return NewBlockArgumentNode(nodeID, location, flags, func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), buffer.ReadLocation())
-	case 13:
-		flags = uint32(buffer.ReadVarInt())
-		return NewBlockLocalVariableNode(nodeID, location, flags, readRequiredConstant())
-	case 14:
-		flags = uint32(buffer.ReadVarInt())
-		return NewBlockNode(nodeID, location, flags, func() []string {
-			count := buffer.ReadVarInt()
-			result := make([]string, count)
-			for i := 0; i < count; i++ {
-				result[i] = readRequiredConstant()
-			}
-			return result
-		}(), func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), buffer.ReadLocation(), buffer.ReadLocation())
-	case 15:
-		flags = uint32(buffer.ReadVarInt())
-		return NewBlockParameterNode(nodeID, location, flags, readOptionalConstant(), buffer.ReadOptionalLocation(), buffer.ReadLocation())
-	case 16:
-		flags = uint32(buffer.ReadVarInt())
-		return NewBlockParametersNode(nodeID, location, flags, func() *ParametersNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*ParametersNode)
-			}
-			return nil
-		}(), func() []Node {
-			count := buffer.ReadVarInt()
-			nodes := make([]Node, count)
-			for i := 0; i < count; i++ {
-				nodes[i] = readRequiredNode()
-			}
-			return nodes
-		}(), buffer.ReadOptionalLocation(), buffer.ReadOptionalLocation())
-	case 17:
-		flags = uint32(buffer.ReadVarInt())
-		return NewBreakNode(nodeID, location, flags, func() *ArgumentsNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*ArgumentsNode)
-			}
-			return nil
-		}(), buffer.ReadLocation())
-	case 18:
-		flags = uint32(buffer.ReadVarInt())
-		return NewCallAndWriteNode(nodeID, location, flags, func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), buffer.ReadOptionalLocation(), buffer.ReadOptionalLocation(), readRequiredConstant(), readRequiredConstant(), buffer.ReadLocation(), readRequiredNode())
-	case 19:
-		flags = uint32(buffer.ReadVarInt())
-		return NewCallNode(nodeID, location, flags, func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), buffer.ReadOptionalLocation(), readRequiredConstant(), buffer.ReadOptionalLocation(), buffer.ReadOptionalLocation(), func() *ArgumentsNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*ArgumentsNode)
-			}
-			return nil
-		}(), buffer.ReadOptionalLocation(), buffer.ReadOptionalLocation(), func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}())
-	case 20:
-		flags = uint32(buffer.ReadVarInt())
-		return NewCallOperatorWriteNode(nodeID, location, flags, func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), buffer.ReadOptionalLocation(), buffer.ReadOptionalLocation(), readRequiredConstant(), readRequiredConstant(), readRequiredConstant(), buffer.ReadLocation(), readRequiredNode())
-	case 21:
-		flags = uint32(buffer.ReadVarInt())
-		return NewCallOrWriteNode(nodeID, location, flags, func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), buffer.ReadOptionalLocation(), buffer.ReadOptionalLocation(), readRequiredConstant(), readRequiredConstant(), buffer.ReadLocation(), readRequiredNode())
-	case 22:
-		flags = uint32(buffer.ReadVarInt())
-		return NewCallTargetNode(nodeID, location, flags, readRequiredNode(), buffer.ReadLocation(), readRequiredConstant(), buffer.ReadLocation())
-	case 23:
-		flags = uint32(buffer.ReadVarInt())
-		return NewCapturePatternNode(nodeID, location, flags, readRequiredNode(), readRequiredNode().(*LocalVariableTargetNode), buffer.ReadLocation())
-	case 24:
-		flags = uint32(buffer.ReadVarInt())
-		return NewCaseMatchNode(nodeID, location, flags, func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), func() []Node {
-			count := buffer.ReadVarInt()
-			nodes := make([]Node, count)
-			for i := 0; i < count; i++ {
-				nodes[i] = readRequiredNode()
-			}
-			return nodes
-		}(), func() *ElseNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*ElseNode)
-			}
-			return nil
-		}(), buffer.ReadLocation(), buffer.ReadLocation())
-	case 25:
-		flags = uint32(buffer.ReadVarInt())
-		return NewCaseNode(nodeID, location, flags, func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), func() []Node {
-			count := buffer.ReadVarInt()
-			nodes := make([]Node, count)
-			for i := 0; i < count; i++ {
-				nodes[i] = readRequiredNode()
-			}
-			return nodes
-		}(), func() *ElseNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*ElseNode)
-			}
-			return nil
-		}(), buffer.ReadLocation(), buffer.ReadLocation())
-	case 26:
-		flags = uint32(buffer.ReadVarInt())
-		return NewClassNode(nodeID, location, flags, func() []string {
-			count := buffer.ReadVarInt()
-			result := make([]string, count)
-			for i := 0; i < count; i++ {
-				result[i] = readRequiredConstant()
-			}
-			return result
-		}(), buffer.ReadLocation(), readRequiredNode(), buffer.ReadOptionalLocation(), func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), buffer.ReadLocation(), readRequiredConstant())
-	case 27:
-		flags = uint32(buffer.ReadVarInt())
-		return NewClassVariableAndWriteNode(nodeID, location, flags, readRequiredConstant(), buffer.ReadLocation(), buffer.ReadLocation(), readRequiredNode())
-	case 28:
-		flags = uint32(buffer.ReadVarInt())
-		return NewClassVariableOperatorWriteNode(nodeID, location, flags, readRequiredConstant(), buffer.ReadLocation(), buffer.ReadLocation(), readRequiredNode(), readRequiredConstant())
-	case 29:
-		flags = uint32(buffer.ReadVarInt())
-		return NewClassVariableOrWriteNode(nodeID, location, flags, readRequiredConstant(), buffer.ReadLocation(), buffer.ReadLocation(), readRequiredNode())
-	case 30:
-		flags = uint32(buffer.ReadVarInt())
-		return NewClassVariableReadNode(nodeID, location, flags, readRequiredConstant())
-	case 31:
-		flags = uint32(buffer.ReadVarInt())
-		return NewClassVariableTargetNode(nodeID, location, flags, readRequiredConstant())
-	case 32:
-		flags = uint32(buffer.ReadVarInt())
-		return NewClassVariableWriteNode(nodeID, location, flags, readRequiredConstant(), buffer.ReadLocation(), readRequiredNode(), buffer.ReadLocation())
-	case 33:
-		flags = uint32(buffer.ReadVarInt())
-		return NewConstantAndWriteNode(nodeID, location, flags, readRequiredConstant(), buffer.ReadLocation(), buffer.ReadLocation(), readRequiredNode())
-	case 34:
-		flags = uint32(buffer.ReadVarInt())
-		return NewConstantOperatorWriteNode(nodeID, location, flags, readRequiredConstant(), buffer.ReadLocation(), buffer.ReadLocation(), readRequiredNode(), readRequiredConstant())
-	case 35:
-		flags = uint32(buffer.ReadVarInt())
-		return NewConstantOrWriteNode(nodeID, location, flags, readRequiredConstant(), buffer.ReadLocation(), buffer.ReadLocation(), readRequiredNode())
-	case 36:
-		flags = uint32(buffer.ReadVarInt())
-		return NewConstantPathAndWriteNode(nodeID, location, flags, readRequiredNode().(*ConstantPathNode), buffer.ReadLocation(), readRequiredNode())
-	case 37:
-		flags = uint32(buffer.ReadVarInt())
-		return NewConstantPathNode(nodeID, location, flags, func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), readOptionalConstant(), buffer.ReadLocation(), buffer.ReadLocation())
-	case 38:
-		flags = uint32(buffer.ReadVarInt())
-		return NewConstantPathOperatorWriteNode(nodeID, location, flags, readRequiredNode().(*ConstantPathNode), buffer.ReadLocation(), readRequiredNode(), readRequiredConstant())
-	case 39:
-		flags = uint32(buffer.ReadVarInt())
-		return NewConstantPathOrWriteNode(nodeID, location, flags, readRequiredNode().(*ConstantPathNode), buffer.ReadLocation(), readRequiredNode())
-	case 40:
-		flags = uint32(buffer.ReadVarInt())
-		return NewConstantPathTargetNode(nodeID, location, flags, func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), readOptionalConstant(), buffer.ReadLocation(), buffer.ReadLocation())
-	case 41:
-		flags = uint32(buffer.ReadVarInt())
-		return NewConstantPathWriteNode(nodeID, location, flags, readRequiredNode().(*ConstantPathNode), buffer.ReadLocation(), readRequiredNode())
-	case 42:
-		flags = uint32(buffer.ReadVarInt())
-		return NewConstantReadNode(nodeID, location, flags, readRequiredConstant())
-	case 43:
-		flags = uint32(buffer.ReadVarInt())
-		return NewConstantTargetNode(nodeID, location, flags, readRequiredConstant())
-	case 44:
-		flags = uint32(buffer.ReadVarInt())
-		return NewConstantWriteNode(nodeID, location, flags, readRequiredConstant(), buffer.ReadLocation(), readRequiredNode(), buffer.ReadLocation())
-	case 45:
-		buffer.ReadUint32() // skip serialized length
-		flags = uint32(buffer.ReadVarInt())
-		return NewDefNode(nodeID, location, flags, readRequiredConstant(), buffer.ReadLocation(), func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), func() *ParametersNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*ParametersNode)
-			}
-			return nil
-		}(), func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), func() []string {
-			count := buffer.ReadVarInt()
-			result := make([]string, count)
-			for i := 0; i < count; i++ {
-				result[i] = readRequiredConstant()
-			}
-			return result
-		}(), buffer.ReadLocation(), buffer.ReadOptionalLocation(), buffer.ReadOptionalLocation(), buffer.ReadOptionalLocation(), buffer.ReadOptionalLocation(), buffer.ReadOptionalLocation())
-	case 46:
-		flags = uint32(buffer.ReadVarInt())
-		return NewDefinedNode(nodeID, location, flags, buffer.ReadOptionalLocation(), readRequiredNode(), buffer.ReadOptionalLocation(), buffer.ReadLocation())
-	case 47:
-		flags = uint32(buffer.ReadVarInt())
-		return NewElseNode(nodeID, location, flags, buffer.ReadLocation(), func() *StatementsNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*StatementsNode)
-			}
-			return nil
-		}(), buffer.ReadOptionalLocation())
-	case 48:
-		flags = uint32(buffer.ReadVarInt())
-		return NewEmbeddedStatementsNode(nodeID, location, flags, buffer.ReadLocation(), func() *StatementsNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*StatementsNode)
-			}
-			return nil
-		}(), buffer.ReadLocation())
-	case 49:
-		flags = uint32(buffer.ReadVarInt())
-		return NewEmbeddedVariableNode(nodeID, location, flags, buffer.ReadLocation(), readRequiredNode())
-	case 50:
-		flags = uint32(buffer.ReadVarInt())
-		return NewEnsureNode(nodeID, location, flags, buffer.ReadLocation(), func() *StatementsNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*StatementsNode)
-			}
-			return nil
-		}(), buffer.ReadLocation())
-	case 51:
-		flags = uint32(buffer.ReadVarInt())
-		return NewFalseNode(nodeID, location, flags)
-	case 52:
-		flags = uint32(buffer.ReadVarInt())
-		return NewFindPatternNode(nodeID, location, flags, func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), readRequiredNode().(*SplatNode), func() []Node {
-			count := buffer.ReadVarInt()
-			nodes := make([]Node, count)
-			for i := 0; i < count; i++ {
-				nodes[i] = readRequiredNode()
-			}
-			return nodes
-		}(), readRequiredNode(), buffer.ReadOptionalLocation(), buffer.ReadOptionalLocation())
-	case 53:
-		flags = uint32(buffer.ReadVarInt())
-		return NewFlipFlopNode(nodeID, location, flags, func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), buffer.ReadLocation())
-	case 54:
-		flags = uint32(buffer.ReadVarInt())
-		return NewFloatNode(nodeID, location, flags, buffer.ReadDouble())
-	case 55:
-		flags = uint32(buffer.ReadVarInt())
-		return NewForNode(nodeID, location, flags, readRequiredNode(), readRequiredNode(), func() *StatementsNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*StatementsNode)
-			}
-			return nil
-		}(), buffer.ReadLocation(), buffer.ReadLocation(), buffer.ReadOptionalLocation(), buffer.ReadLocation())
-	case 56:
-		flags = uint32(buffer.ReadVarInt())
-		return NewForwardingArgumentsNode(nodeID, location, flags)
-	case 57:
-		flags = uint32(buffer.ReadVarInt())
-		return NewForwardingParameterNode(nodeID, location, flags)
-	case 58:
-		flags = uint32(buffer.ReadVarInt())
-		return NewForwardingSuperNode(nodeID, location, flags, func() *BlockNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*BlockNode)
-			}
-			return nil
-		}())
-	case 59:
-		flags = uint32(buffer.ReadVarInt())
-		return NewGlobalVariableAndWriteNode(nodeID, location, flags, readRequiredConstant(), buffer.ReadLocation(), buffer.ReadLocation(), readRequiredNode())
-	case 60:
-		flags = uint32(buffer.ReadVarInt())
-		return NewGlobalVariableOperatorWriteNode(nodeID, location, flags, readRequiredConstant(), buffer.ReadLocation(), buffer.ReadLocation(), readRequiredNode(), readRequiredConstant())
-	case 61:
-		flags = uint32(buffer.ReadVarInt())
-		return NewGlobalVariableOrWriteNode(nodeID, location, flags, readRequiredConstant(), buffer.ReadLocation(), buffer.ReadLocation(), readRequiredNode())
-	case 62:
-		flags = uint32(buffer.ReadVarInt())
-		return NewGlobalVariableReadNode(nodeID, location, flags, readRequiredConstant())
-	case 63:
-		flags = uint32(buffer.ReadVarInt())
-		return NewGlobalVariableTargetNode(nodeID, location, flags, readRequiredConstant())
-	case 64:
-		flags = uint32(buffer.ReadVarInt())
-		return NewGlobalVariableWriteNode(nodeID, location, flags, readRequiredConstant(), buffer.ReadLocation(), readRequiredNode(), buffer.ReadLocation())
-	case 65:
-		flags = uint32(buffer.ReadVarInt())
-		return NewHashNode(nodeID, location, flags, buffer.ReadLocation(), func() []Node {
-			count := buffer.ReadVarInt()
-			nodes := make([]Node, count)
-			for i := 0; i < count; i++ {
-				nodes[i] = readRequiredNode()
-			}
-			return nodes
-		}(), buffer.ReadLocation())
-	case 66:
-		flags = uint32(buffer.ReadVarInt())
-		return NewHashPatternNode(nodeID, location, flags, func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), func() []Node {
-			count := buffer.ReadVarInt()
-			nodes := make([]Node, count)
-			for i := 0; i < count; i++ {
-				nodes[i] = readRequiredNode()
-			}
-			return nodes
-		}(), func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), buffer.ReadOptionalLocation(), buffer.ReadOptionalLocation())
-	case 67:
-		flags = uint32(buffer.ReadVarInt())
-		return NewIfNode(nodeID, location, flags, buffer.ReadOptionalLocation(), readRequiredNode(), buffer.ReadOptionalLocation(), func() *StatementsNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*StatementsNode)
-			}
-			return nil
-		}(), func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), buffer.ReadOptionalLocation())
-	case 68:
-		flags = uint32(buffer.ReadVarInt())
-		return NewImaginaryNode(nodeID, location, flags, readRequiredNode())
-	case 69:
-		flags = uint32(buffer.ReadVarInt())
-		return NewImplicitNode(nodeID, location, flags, readRequiredNode())
-	case 70:
-		flags = uint32(buffer.ReadVarInt())
-		return NewImplicitRestNode(nodeID, location, flags)
-	case 71:
-		flags = uint32(buffer.ReadVarInt())
-		return NewInNode(nodeID, location, flags, readRequiredNode(), func() *StatementsNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*StatementsNode)
-			}
-			return nil
-		}(), buffer.ReadLocation(), buffer.ReadOptionalLocation())
-	case 72:
-		flags = uint32(buffer.ReadVarInt())
-		return NewIndexAndWriteNode(nodeID, location, flags, func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), buffer.ReadOptionalLocation(), buffer.ReadLocation(), func() *ArgumentsNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*ArgumentsNode)
-			}
-			return nil
-		}(), buffer.ReadLocation(), func() *BlockArgumentNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*BlockArgumentNode)
-			}
-			return nil
-		}(), buffer.ReadLocation(), readRequiredNode())
-	case 73:
-		flags = uint32(buffer.ReadVarInt())
-		return NewIndexOperatorWriteNode(nodeID, location, flags, func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), buffer.ReadOptionalLocation(), buffer.ReadLocation(), func() *ArgumentsNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*ArgumentsNode)
-			}
-			return nil
-		}(), buffer.ReadLocation(), func() *BlockArgumentNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*BlockArgumentNode)
-			}
-			return nil
-		}(), readRequiredConstant(), buffer.ReadLocation(), readRequiredNode())
-	case 74:
-		flags = uint32(buffer.ReadVarInt())
-		return NewIndexOrWriteNode(nodeID, location, flags, func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), buffer.ReadOptionalLocation(), buffer.ReadLocation(), func() *ArgumentsNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*ArgumentsNode)
-			}
-			return nil
-		}(), buffer.ReadLocation(), func() *BlockArgumentNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*BlockArgumentNode)
-			}
-			return nil
-		}(), buffer.ReadLocation(), readRequiredNode())
-	case 75:
-		flags = uint32(buffer.ReadVarInt())
-		return NewIndexTargetNode(nodeID, location, flags, readRequiredNode(), buffer.ReadLocation(), func() *ArgumentsNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*ArgumentsNode)
-			}
-			return nil
-		}(), buffer.ReadLocation(), func() *BlockArgumentNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*BlockArgumentNode)
-			}
-			return nil
-		}())
-	case 76:
-		flags = uint32(buffer.ReadVarInt())
-		return NewInstanceVariableAndWriteNode(nodeID, location, flags, readRequiredConstant(), buffer.ReadLocation(), buffer.ReadLocation(), readRequiredNode())
-	case 77:
-		flags = uint32(buffer.ReadVarInt())
-		return NewInstanceVariableOperatorWriteNode(nodeID, location, flags, readRequiredConstant(), buffer.ReadLocation(), buffer.ReadLocation(), readRequiredNode(), readRequiredConstant())
-	case 78:
-		flags = uint32(buffer.ReadVarInt())
-		return NewInstanceVariableOrWriteNode(nodeID, location, flags, readRequiredConstant(), buffer.ReadLocation(), buffer.ReadLocation(), readRequiredNode())
-	case 79:
-		flags = uint32(buffer.ReadVarInt())
-		return NewInstanceVariableReadNode(nodeID, location, flags, readRequiredConstant())
-	case 80:
-		flags = uint32(buffer.ReadVarInt())
-		return NewInstanceVariableTargetNode(nodeID, location, flags, readRequiredConstant())
-	case 81:
-		flags = uint32(buffer.ReadVarInt())
-		return NewInstanceVariableWriteNode(nodeID, location, flags, readRequiredConstant(), buffer.ReadLocation(), readRequiredNode(), buffer.ReadLocation())
-	case 82:
-		flags = uint32(buffer.ReadVarInt())
-		return NewIntegerNode(nodeID, location, flags, readInteger())
-	case 83:
-		flags = uint32(buffer.ReadVarInt())
-		return NewInterpolatedMatchLastLineNode(nodeID, location, flags, buffer.ReadLocation(), func() []Node {
-			count := buffer.ReadVarInt()
-			nodes := make([]Node, count)
-			for i := 0; i < count; i++ {
-				nodes[i] = readRequiredNode()
-			}
-			return nodes
-		}(), buffer.ReadLocation())
-	case 84:
-		flags = uint32(buffer.ReadVarInt())
-		return NewInterpolatedRegularExpressionNode(nodeID, location, flags, buffer.ReadLocation(), func() []Node {
-			count := buffer.ReadVarInt()
-			nodes := make([]Node, count)
-			for i := 0; i < count; i++ {
-				nodes[i] = readRequiredNode()
-			}
-			return nodes
-		}(), buffer.ReadLocation())
-	case 85:
-		flags = uint32(buffer.ReadVarInt())
-		return NewInterpolatedStringNode(nodeID, location, flags, buffer.ReadOptionalLocation(), func() []Node {
-			count := buffer.ReadVarInt()
-			nodes := make([]Node, count)
-			for i := 0; i < count; i++ {
-				nodes[i] = readRequiredNode()
-			}
-			return nodes
-		}(), buffer.ReadOptionalLocation())
-	case 86:
-		flags = uint32(buffer.ReadVarInt())
-		return NewInterpolatedSymbolNode(nodeID, location, flags, buffer.ReadOptionalLocation(), func() []Node {
-			count := buffer.ReadVarInt()
-			nodes := make([]Node, count)
-			for i := 0; i < count; i++ {
-				nodes[i] = readRequiredNode()
-			}
-			return nodes
-		}(), buffer.ReadOptionalLocation())
-	case 87:
-		flags = uint32(buffer.ReadVarInt())
-		return NewInterpolatedXStringNode(nodeID, location, flags, buffer.ReadLocation(), func() []Node {
-			count := buffer.ReadVarInt()
-			nodes := make([]Node, count)
-			for i := 0; i < count; i++ {
-				nodes[i] = readRequiredNode()
-			}
-			return nodes
-		}(), buffer.ReadLocation())
-	case 88:
-		flags = uint32(buffer.ReadVarInt())
-		return NewItLocalVariableReadNode(nodeID, location, flags)
-	case 89:
-		flags = uint32(buffer.ReadVarInt())
-		return NewItParametersNode(nodeID, location, flags)
-	case 90:
-		flags = uint32(buffer.ReadVarInt())
-		return NewKeywordHashNode(nodeID, location, flags, func() []Node {
-			count := buffer.ReadVarInt()
-			nodes := make([]Node, count)
-			for i := 0; i < count; i++ {
-				nodes[i] = readRequiredNode()
-			}
-			return nodes
-		}())
-	case 91:
-		flags = uint32(buffer.ReadVarInt())
-		return NewKeywordRestParameterNode(nodeID, location, flags, readOptionalConstant(), buffer.ReadOptionalLocation(), buffer.ReadLocation())
-	case 92:
-		flags = uint32(buffer.ReadVarInt())
-		return NewLambdaNode(nodeID, location, flags, func() []string {
-			count := buffer.ReadVarInt()
-			result := make([]string, count)
-			for i := 0; i < count; i++ {
-				result[i] = readRequiredConstant()
-			}
-			return result
-		}(), buffer.ReadLocation(), buffer.ReadLocation(), buffer.ReadLocation(), func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}())
-	case 93:
-		flags = uint32(buffer.ReadVarInt())
-		return NewLocalVariableAndWriteNode(nodeID, location, flags, buffer.ReadLocation(), buffer.ReadLocation(), readRequiredNode(), readRequiredConstant(), uint32(buffer.ReadVarInt()))
-	case 94:
-		flags = uint32(buffer.ReadVarInt())
-		return NewLocalVariableOperatorWriteNode(nodeID, location, flags, buffer.ReadLocation(), buffer.ReadLocation(), readRequiredNode(), readRequiredConstant(), readRequiredConstant(), uint32(buffer.ReadVarInt()))
-	case 95:
-		flags = uint32(buffer.ReadVarInt())
-		return NewLocalVariableOrWriteNode(nodeID, location, flags, buffer.ReadLocation(), buffer.ReadLocation(), readRequiredNode(), readRequiredConstant(), uint32(buffer.ReadVarInt()))
-	case 96:
-		flags = uint32(buffer.ReadVarInt())
-		return NewLocalVariableReadNode(nodeID, location, flags, readRequiredConstant(), uint32(buffer.ReadVarInt()))
-	case 97:
-		flags = uint32(buffer.ReadVarInt())
-		return NewLocalVariableTargetNode(nodeID, location, flags, readRequiredConstant(), uint32(buffer.ReadVarInt()))
-	case 98:
-		flags = uint32(buffer.ReadVarInt())
-		return NewLocalVariableWriteNode(nodeID, location, flags, readRequiredConstant(), uint32(buffer.ReadVarInt()), buffer.ReadLocation(), readRequiredNode(), buffer.ReadLocation())
-	case 99:
-		flags = uint32(buffer.ReadVarInt())
-		return NewMatchLastLineNode(nodeID, location, flags, buffer.ReadLocation(), buffer.ReadLocation(), buffer.ReadLocation(), buffer.ReadStringField(flags))
-	case 100:
-		flags = uint32(buffer.ReadVarInt())
-		return NewMatchPredicateNode(nodeID, location, flags, readRequiredNode(), readRequiredNode(), buffer.ReadLocation())
-	case 101:
-		flags = uint32(buffer.ReadVarInt())
-		return NewMatchRequiredNode(nodeID, location, flags, readRequiredNode(), readRequiredNode(), buffer.ReadLocation())
-	case 102:
-		flags = uint32(buffer.ReadVarInt())
-		return NewMatchWriteNode(nodeID, location, flags, readRequiredNode().(*CallNode), func() []Node {
-			count := buffer.ReadVarInt()
-			nodes := make([]Node, count)
-			for i := 0; i < count; i++ {
-				nodes[i] = readRequiredNode()
-			}
-			return nodes
-		}())
-	case 103:
-		flags = uint32(buffer.ReadVarInt())
-		return NewMissingNode(nodeID, location, flags)
-	case 104:
-		flags = uint32(buffer.ReadVarInt())
-		return NewModuleNode(nodeID, location, flags, func() []string {
-			count := buffer.ReadVarInt()
-			result := make([]string, count)
-			for i := 0; i < count; i++ {
-				result[i] = readRequiredConstant()
-			}
-			return result
-		}(), buffer.ReadLocation(), readRequiredNode(), func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), buffer.ReadLocation(), readRequiredConstant())
-	case 105:
-		flags = uint32(buffer.ReadVarInt())
-		return NewMultiTargetNode(nodeID, location, flags, func() []Node {
-			count := buffer.ReadVarInt()
-			nodes := make([]Node, count)
-			for i := 0; i < count; i++ {
-				nodes[i] = readRequiredNode()
-			}
-			return nodes
-		}(), func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), func() []Node {
-			count := buffer.ReadVarInt()
-			nodes := make([]Node, count)
-			for i := 0; i < count; i++ {
-				nodes[i] = readRequiredNode()
-			}
-			return nodes
-		}(), buffer.ReadOptionalLocation(), buffer.ReadOptionalLocation())
-	case 106:
-		flags = uint32(buffer.ReadVarInt())
-		return NewMultiWriteNode(nodeID, location, flags, func() []Node {
-			count := buffer.ReadVarInt()
-			nodes := make([]Node, count)
-			for i := 0; i < count; i++ {
-				nodes[i] = readRequiredNode()
-			}
-			return nodes
-		}(), func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), func() []Node {
-			count := buffer.ReadVarInt()
-			nodes := make([]Node, count)
-			for i := 0; i < count; i++ {
-				nodes[i] = readRequiredNode()
-			}
-			return nodes
-		}(), buffer.ReadOptionalLocation(), buffer.ReadOptionalLocation(), buffer.ReadLocation(), readRequiredNode())
-	case 107:
-		flags = uint32(buffer.ReadVarInt())
-		return NewNextNode(nodeID, location, flags, func() *ArgumentsNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*ArgumentsNode)
-			}
-			return nil
-		}(), buffer.ReadLocation())
-	case 108:
-		flags = uint32(buffer.ReadVarInt())
-		return NewNilNode(nodeID, location, flags)
-	case 109:
-		flags = uint32(buffer.ReadVarInt())
-		return NewNoKeywordsParameterNode(nodeID, location, flags, buffer.ReadLocation(), buffer.ReadLocation())
-	case 110:
-		flags = uint32(buffer.ReadVarInt())
-		return NewNumberedParametersNode(nodeID, location, flags, buffer.ReadRawByte())
-	case 111:
-		flags = uint32(buffer.ReadVarInt())
-		return NewNumberedReferenceReadNode(nodeID, location, flags, uint32(buffer.ReadVarInt()))
-	case 112:
-		flags = uint32(buffer.ReadVarInt())
-		return NewOptionalKeywordParameterNode(nodeID, location, flags, readRequiredConstant(), buffer.ReadLocation(), readRequiredNode())
-	case 113:
-		flags = uint32(buffer.ReadVarInt())
-		return NewOptionalParameterNode(nodeID, location, flags, readRequiredConstant(), buffer.ReadLocation(), buffer.ReadLocation(), readRequiredNode())
-	case 114:
-		flags = uint32(buffer.ReadVarInt())
-		return NewOrNode(nodeID, location, flags, readRequiredNode(), readRequiredNode(), buffer.ReadLocation())
-	case 115:
-		flags = uint32(buffer.ReadVarInt())
-		return NewParametersNode(nodeID, location, flags, func() []Node {
-			count := buffer.ReadVarInt()
-			nodes := make([]Node, count)
-			for i := 0; i < count; i++ {
-				nodes[i] = readRequiredNode()
-			}
-			return nodes
-		}(), func() []Node {
-			count := buffer.ReadVarInt()
-			nodes := make([]Node, count)
-			for i := 0; i < count; i++ {
-				nodes[i] = readRequiredNode()
-			}
-			return nodes
-		}(), func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), func() []Node {
-			count := buffer.ReadVarInt()
-			nodes := make([]Node, count)
-			for i := 0; i < count; i++ {
-				nodes[i] = readRequiredNode()
-			}
-			return nodes
-		}(), func() []Node {
-			count := buffer.ReadVarInt()
-			nodes := make([]Node, count)
-			for i := 0; i < count; i++ {
-				nodes[i] = readRequiredNode()
-			}
-			return nodes
-		}(), func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), func() *BlockParameterNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*BlockParameterNode)
-			}
-			return nil
-		}())
-	case 116:
-		flags = uint32(buffer.ReadVarInt())
-		return NewParenthesesNode(nodeID, location, flags, func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), buffer.ReadLocation(), buffer.ReadLocation())
-	case 117:
-		flags = uint32(buffer.ReadVarInt())
-		return NewPinnedExpressionNode(nodeID, location, flags, readRequiredNode(), buffer.ReadLocation(), buffer.ReadLocation(), buffer.ReadLocation())
-	case 118:
-		flags = uint32(buffer.ReadVarInt())
-		return NewPinnedVariableNode(nodeID, location, flags, readRequiredNode(), buffer.ReadLocation())
-	case 119:
-		flags = uint32(buffer.ReadVarInt())
-		return NewPostExecutionNode(nodeID, location, flags, func() *StatementsNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*StatementsNode)
-			}
-			return nil
-		}(), buffer.ReadLocation(), buffer.ReadLocation(), buffer.ReadLocation())
-	case 120:
-		flags = uint32(buffer.ReadVarInt())
-		return NewPreExecutionNode(nodeID, location, flags, func() *StatementsNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*StatementsNode)
-			}
-			return nil
-		}(), buffer.ReadLocation(), buffer.ReadLocation(), buffer.ReadLocation())
-	case 121:
-		flags = uint32(buffer.ReadVarInt())
-		return NewProgramNode(nodeID, location, flags, func() []string {
-			count := buffer.ReadVarInt()
-			result := make([]string, count)
-			for i := 0; i < count; i++ {
-				result[i] = readRequiredConstant()
-			}
-			return result
-		}(), readRequiredNode().(*StatementsNode))
-	case 122:
-		flags = uint32(buffer.ReadVarInt())
-		return NewRangeNode(nodeID, location, flags, func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), buffer.ReadLocation())
-	case 123:
-		flags = uint32(buffer.ReadVarInt())
-		return NewRationalNode(nodeID, location, flags, readInteger(), readInteger())
-	case 124:
-		flags = uint32(buffer.ReadVarInt())
-		return NewRedoNode(nodeID, location, flags)
-	case 125:
-		flags = uint32(buffer.ReadVarInt())
-		return NewRegularExpressionNode(nodeID, location, flags, buffer.ReadLocation(), buffer.ReadLocation(), buffer.ReadLocation(), buffer.ReadStringField(flags))
-	case 126:
-		flags = uint32(buffer.ReadVarInt())
-		return NewRequiredKeywordParameterNode(nodeID, location, flags, readRequiredConstant(), buffer.ReadLocation())
-	case 127:
-		flags = uint32(buffer.ReadVarInt())
-		return NewRequiredParameterNode(nodeID, location, flags, readRequiredConstant())
-	case 128:
-		flags = uint32(buffer.ReadVarInt())
-		return NewRescueModifierNode(nodeID, location, flags, readRequiredNode(), buffer.ReadLocation(), readRequiredNode())
-	case 129:
-		flags = uint32(buffer.ReadVarInt())
-		return NewRescueNode(nodeID, location, flags, buffer.ReadLocation(), func() []Node {
-			count := buffer.ReadVarInt()
-			nodes := make([]Node, count)
-			for i := 0; i < count; i++ {
-				nodes[i] = readRequiredNode()
-			}
-			return nodes
-		}(), buffer.ReadOptionalLocation(), func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), buffer.ReadOptionalLocation(), func() *StatementsNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*StatementsNode)
-			}
-			return nil
-		}(), func() *RescueNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*RescueNode)
-			}
-			return nil
-		}())
-	case 130:
-		flags = uint32(buffer.ReadVarInt())
-		return NewRestParameterNode(nodeID, location, flags, readOptionalConstant(), buffer.ReadOptionalLocation(), buffer.ReadLocation())
-	case 131:
-		flags = uint32(buffer.ReadVarInt())
-		return NewRetryNode(nodeID, location, flags)
-	case 132:
-		flags = uint32(buffer.ReadVarInt())
-		return NewReturnNode(nodeID, location, flags, buffer.ReadLocation(), func() *ArgumentsNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*ArgumentsNode)
-			}
-			return nil
-		}())
-	case 133:
-		flags = uint32(buffer.ReadVarInt())
-		return NewSelfNode(nodeID, location, flags)
-	case 134:
-		flags = uint32(buffer.ReadVarInt())
-		return NewShareableConstantNode(nodeID, location, flags, readRequiredNode())
-	case 135:
-		flags = uint32(buffer.ReadVarInt())
-		return NewSingletonClassNode(nodeID, location, flags, func() []string {
-			count := buffer.ReadVarInt()
-			result := make([]string, count)
-			for i := 0; i < count; i++ {
-				result[i] = readRequiredConstant()
-			}
-			return result
-		}(), buffer.ReadLocation(), buffer.ReadLocation(), readRequiredNode(), func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}(), buffer.ReadLocation())
-	case 136:
-		flags = uint32(buffer.ReadVarInt())
-		return NewSourceEncodingNode(nodeID, location, flags)
-	case 137:
-		flags = uint32(buffer.ReadVarInt())
-		return NewSourceFileNode(nodeID, location, flags, buffer.ReadStringField(flags))
-	case 138:
-		flags = uint32(buffer.ReadVarInt())
-		return NewSourceLineNode(nodeID, location, flags)
-	case 139:
-		flags = uint32(buffer.ReadVarInt())
-		return NewSplatNode(nodeID, location, flags, buffer.ReadLocation(), func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}())
-	case 140:
-		flags = uint32(buffer.ReadVarInt())
-		return NewStatementsNode(nodeID, location, flags, func() []Node {
-			count := buffer.ReadVarInt()
-			nodes := make([]Node, count)
-			for i := 0; i < count; i++ {
-				nodes[i] = readRequiredNode()
-			}
-			return nodes
-		}())
-	case 141:
-		flags = uint32(buffer.ReadVarInt())
-		return NewStringNode(nodeID, location, flags, buffer.ReadOptionalLocation(), buffer.ReadLocation(), buffer.ReadOptionalLocation(), buffer.ReadStringField(flags))
-	case 142:
-		flags = uint32(buffer.ReadVarInt())
-		return NewSuperNode(nodeID, location, flags, buffer.ReadLocation(), buffer.ReadOptionalLocation(), func() *ArgumentsNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*ArgumentsNode)
-			}
-			return nil
-		}(), buffer.ReadOptionalLocation(), func() Node {
-			if n := readOptionalNode(); n != nil {
-				return n
-			}
-			return nil
-		}())
-	case 143:
-		flags = uint32(buffer.ReadVarInt())
-		return NewSymbolNode(nodeID, location, flags, buffer.ReadOptionalLocation(), buffer.ReadOptionalLocation(), buffer.ReadOptionalLocation(), buffer.ReadStringField(flags))
-	case 144:
-		flags = uint32(buffer.ReadVarInt())
-		return NewTrueNode(nodeID, location, flags)
-	case 145:
-		flags = uint32(buffer.ReadVarInt())
-		return NewUndefNode(nodeID, location, flags, func() []Node {
-			count := buffer.ReadVarInt()
-			nodes := make([]Node, count)
-			for i := 0; i < count; i++ {
-				nodes[i] = readRequiredNode()
-			}
-			return nodes
-		}(), buffer.ReadLocation())
-	case 146:
-		flags = uint32(buffer.ReadVarInt())
-		return NewUnlessNode(nodeID, location, flags, buffer.ReadLocation(), readRequiredNode(), buffer.ReadOptionalLocation(), func() *StatementsNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*StatementsNode)
-			}
-			return nil
-		}(), func() *ElseNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*ElseNode)
-			}
-			return nil
-		}(), buffer.ReadOptionalLocation())
-	case 147:
-		flags = uint32(buffer.ReadVarInt())
-		return NewUntilNode(nodeID, location, flags, buffer.ReadLocation(), buffer.ReadOptionalLocation(), buffer.ReadOptionalLocation(), readRequiredNode(), func() *StatementsNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*StatementsNode)
-			}
-			return nil
-		}())
-	case 148:
-		flags = uint32(buffer.ReadVarInt())
-		return NewWhenNode(nodeID, location, flags, buffer.ReadLocation(), func() []Node {
-			count := buffer.ReadVarInt()
-			nodes := make([]Node, count)
-			for i := 0; i < count; i++ {
-				nodes[i] = readRequiredNode()
-			}
-			return nodes
-		}(), buffer.ReadOptionalLocation(), func() *StatementsNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*StatementsNode)
-			}
-			return nil
-		}())
-	case 149:
-		flags = uint32(buffer.ReadVarInt())
-		return NewWhileNode(nodeID, location, flags, buffer.ReadLocation(), buffer.ReadOptionalLocation(), buffer.ReadOptionalLocation(), readRequiredNode(), func() *StatementsNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*StatementsNode)
-			}
-			return nil
-		}())
-	case 150:
-		flags = uint32(buffer.ReadVarInt())
-		return NewXStringNode(nodeID, location, flags, buffer.ReadLocation(), buffer.ReadLocation(), buffer.ReadLocation(), buffer.ReadStringField(flags))
-	case 151:
-		flags = uint32(buffer.ReadVarInt())
-		return NewYieldNode(nodeID, location, flags, buffer.ReadLocation(), buffer.ReadOptionalLocation(), func() *ArgumentsNode {
-			if n := readOptionalNode(); n != nil {
-				return n.(*ArgumentsNode)
-			}
-			return nil
-		}(), buffer.ReadOptionalLocation())
-	default:
-		panic(fmt.Sprintf("Unknown node type: %d", nodeType))
+		switch nodeType {
+		case 0:
+			stack = append(stack, nil)
+		case lazyMarker:
+			buffer.ReadRawBytes(8)
+		case 1:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldKeywordLoc := buffer.ReadLocation()
+			fieldOldName := pop()
+			fieldNewName := pop()
+			stack = append(stack, NewAliasGlobalVariableNode(nodeID, location, flags, fieldNewName, fieldOldName, fieldKeywordLoc))
+		case 2:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldKeywordLoc := buffer.ReadLocation()
+			fieldOldName := pop()
+			fieldNewName := pop()
+			stack = append(stack, NewAliasMethodNode(nodeID, location, flags, fieldNewName, fieldOldName, fieldKeywordLoc))
+		case 3:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldRight := pop()
+			fieldLeft := pop()
+			stack = append(stack, NewAlternationPatternNode(nodeID, location, flags, fieldLeft, fieldRight, fieldOperatorLoc))
+		case 4:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldRight := pop()
+			fieldLeft := pop()
+			stack = append(stack, NewAndNode(nodeID, location, flags, fieldLeft, fieldRight, fieldOperatorLoc))
+		case 5:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldArgumentsSize := buffer.ReadVarInt()
+			fieldArguments := popList(fieldArgumentsSize)
+			stack = append(stack, NewArgumentsNode(nodeID, location, flags, fieldArguments))
+		case 6:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldElementsSize := buffer.ReadVarInt()
+			fieldOpeningLoc := buffer.ReadOptionalLocation()
+			fieldClosingLoc := buffer.ReadOptionalLocation()
+			fieldElements := popList(fieldElementsSize)
+			stack = append(stack, NewArrayNode(nodeID, location, flags, fieldElements, fieldOpeningLoc, fieldClosingLoc))
+		case 7:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldRequiredsSize := buffer.ReadVarInt()
+			fieldPostsSize := buffer.ReadVarInt()
+			fieldOpeningLoc := buffer.ReadOptionalLocation()
+			fieldClosingLoc := buffer.ReadOptionalLocation()
+			fieldPosts := popList(fieldPostsSize)
+			fieldRest := pop()
+			fieldRequireds := popList(fieldRequiredsSize)
+			fieldConstant := pop()
+			stack = append(stack, NewArrayPatternNode(nodeID, location, flags, fieldConstant, fieldRequireds, fieldRest, fieldPosts, fieldOpeningLoc, fieldClosingLoc))
+		case 8:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldOperatorLoc := buffer.ReadOptionalLocation()
+			fieldValue := pop()
+			fieldKey := pop()
+			stack = append(stack, NewAssocNode(nodeID, location, flags, fieldKey, fieldValue, fieldOperatorLoc))
+		case 9:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldValue := pop()
+			stack = append(stack, NewAssocSplatNode(nodeID, location, flags, fieldValue, fieldOperatorLoc))
+		case 10:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readRequiredConstant()
+			stack = append(stack, NewBackReferenceReadNode(nodeID, location, flags, fieldName))
+		case 11:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldBeginKeywordLoc := buffer.ReadOptionalLocation()
+			fieldEndKeywordLoc := buffer.ReadOptionalLocation()
+			fieldEnsureClause := func() *EnsureNode { n, _ := pop().(*EnsureNode); return n }()
+			fieldElseClause := func() *ElseNode { n, _ := pop().(*ElseNode); return n }()
+			fieldRescueClause := func() *RescueNode { n, _ := pop().(*RescueNode); return n }()
+			fieldStatements := func() *StatementsNode { n, _ := pop().(*StatementsNode); return n }()
+			stack = append(stack, NewBeginNode(nodeID, location, flags, fieldBeginKeywordLoc, fieldStatements, fieldRescueClause, fieldElseClause, fieldEnsureClause, fieldEndKeywordLoc))
+		case 12:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldExpression := pop()
+			stack = append(stack, NewBlockArgumentNode(nodeID, location, flags, fieldExpression, fieldOperatorLoc))
+		case 13:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readRequiredConstant()
+			stack = append(stack, NewBlockLocalVariableNode(nodeID, location, flags, fieldName))
+		case 14:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldLocals := func() []string {
+				count := buffer.ReadVarInt()
+				result := make([]string, count)
+				for i := 0; i < count; i++ {
+					result[i] = readRequiredConstant()
+				}
+				return result
+			}()
+			fieldOpeningLoc := buffer.ReadLocation()
+			fieldClosingLoc := buffer.ReadLocation()
+			fieldBody := pop()
+			fieldParameters := pop()
+			stack = append(stack, NewBlockNode(nodeID, location, flags, fieldLocals, fieldParameters, fieldBody, fieldOpeningLoc, fieldClosingLoc))
+		case 15:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readOptionalConstant()
+			fieldNameLoc := buffer.ReadOptionalLocation()
+			fieldOperatorLoc := buffer.ReadLocation()
+			stack = append(stack, NewBlockParameterNode(nodeID, location, flags, fieldName, fieldNameLoc, fieldOperatorLoc))
+		case 16:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldLocalsSize := buffer.ReadVarInt()
+			fieldOpeningLoc := buffer.ReadOptionalLocation()
+			fieldClosingLoc := buffer.ReadOptionalLocation()
+			fieldLocals := popList(fieldLocalsSize)
+			fieldParameters := func() *ParametersNode { n, _ := pop().(*ParametersNode); return n }()
+			stack = append(stack, NewBlockParametersNode(nodeID, location, flags, fieldParameters, fieldLocals, fieldOpeningLoc, fieldClosingLoc))
+		case 17:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldKeywordLoc := buffer.ReadLocation()
+			fieldArguments := func() *ArgumentsNode { n, _ := pop().(*ArgumentsNode); return n }()
+			stack = append(stack, NewBreakNode(nodeID, location, flags, fieldArguments, fieldKeywordLoc))
+		case 18:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldCallOperatorLoc := buffer.ReadOptionalLocation()
+			fieldMessageLoc := buffer.ReadOptionalLocation()
+			fieldReadName := readRequiredConstant()
+			fieldWriteName := readRequiredConstant()
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldValue := pop()
+			fieldReceiver := pop()
+			stack = append(stack, NewCallAndWriteNode(nodeID, location, flags, fieldReceiver, fieldCallOperatorLoc, fieldMessageLoc, fieldReadName, fieldWriteName, fieldOperatorLoc, fieldValue))
+		case 19:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldCallOperatorLoc := buffer.ReadOptionalLocation()
+			fieldName := readRequiredConstant()
+			fieldMessageLoc := buffer.ReadOptionalLocation()
+			fieldOpeningLoc := buffer.ReadOptionalLocation()
+			fieldClosingLoc := buffer.ReadOptionalLocation()
+			fieldEqualLoc := buffer.ReadOptionalLocation()
+			fieldBlock := pop()
+			fieldArguments := func() *ArgumentsNode { n, _ := pop().(*ArgumentsNode); return n }()
+			fieldReceiver := pop()
+			stack = append(stack, NewCallNode(nodeID, location, flags, fieldReceiver, fieldCallOperatorLoc, fieldName, fieldMessageLoc, fieldOpeningLoc, fieldArguments, fieldClosingLoc, fieldEqualLoc, fieldBlock))
+		case 20:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldCallOperatorLoc := buffer.ReadOptionalLocation()
+			fieldMessageLoc := buffer.ReadOptionalLocation()
+			fieldReadName := readRequiredConstant()
+			fieldWriteName := readRequiredConstant()
+			fieldBinaryOperator := readRequiredConstant()
+			fieldBinaryOperatorLoc := buffer.ReadLocation()
+			fieldValue := pop()
+			fieldReceiver := pop()
+			stack = append(stack, NewCallOperatorWriteNode(nodeID, location, flags, fieldReceiver, fieldCallOperatorLoc, fieldMessageLoc, fieldReadName, fieldWriteName, fieldBinaryOperator, fieldBinaryOperatorLoc, fieldValue))
+		case 21:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldCallOperatorLoc := buffer.ReadOptionalLocation()
+			fieldMessageLoc := buffer.ReadOptionalLocation()
+			fieldReadName := readRequiredConstant()
+			fieldWriteName := readRequiredConstant()
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldValue := pop()
+			fieldReceiver := pop()
+			stack = append(stack, NewCallOrWriteNode(nodeID, location, flags, fieldReceiver, fieldCallOperatorLoc, fieldMessageLoc, fieldReadName, fieldWriteName, fieldOperatorLoc, fieldValue))
+		case 22:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldCallOperatorLoc := buffer.ReadLocation()
+			fieldName := readRequiredConstant()
+			fieldMessageLoc := buffer.ReadLocation()
+			fieldReceiver := pop()
+			stack = append(stack, NewCallTargetNode(nodeID, location, flags, fieldReceiver, fieldCallOperatorLoc, fieldName, fieldMessageLoc))
+		case 23:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldTarget := func() *LocalVariableTargetNode { n, _ := pop().(*LocalVariableTargetNode); return n }()
+			fieldValue := pop()
+			stack = append(stack, NewCapturePatternNode(nodeID, location, flags, fieldValue, fieldTarget, fieldOperatorLoc))
+		case 24:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldConditionsSize := buffer.ReadVarInt()
+			fieldCaseKeywordLoc := buffer.ReadLocation()
+			fieldEndKeywordLoc := buffer.ReadLocation()
+			fieldElseClause := func() *ElseNode { n, _ := pop().(*ElseNode); return n }()
+			fieldConditions := popList(fieldConditionsSize)
+			fieldPredicate := pop()
+			stack = append(stack, NewCaseMatchNode(nodeID, location, flags, fieldPredicate, fieldConditions, fieldElseClause, fieldCaseKeywordLoc, fieldEndKeywordLoc))
+		case 25:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldConditionsSize := buffer.ReadVarInt()
+			fieldCaseKeywordLoc := buffer.ReadLocation()
+			fieldEndKeywordLoc := buffer.ReadLocation()
+			fieldElseClause := func() *ElseNode { n, _ := pop().(*ElseNode); return n }()
+			fieldConditions := popList(fieldConditionsSize)
+			fieldPredicate := pop()
+			stack = append(stack, NewCaseNode(nodeID, location, flags, fieldPredicate, fieldConditions, fieldElseClause, fieldCaseKeywordLoc, fieldEndKeywordLoc))
+		case 26:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldLocals := func() []string {
+				count := buffer.ReadVarInt()
+				result := make([]string, count)
+				for i := 0; i < count; i++ {
+					result[i] = readRequiredConstant()
+				}
+				return result
+			}()
+			fieldClassKeywordLoc := buffer.ReadLocation()
+			fieldInheritanceOperatorLoc := buffer.ReadOptionalLocation()
+			fieldEndKeywordLoc := buffer.ReadLocation()
+			fieldName := readRequiredConstant()
+			fieldBody := pop()
+			fieldSuperclass := pop()
+			fieldConstantPath := pop()
+			stack = append(stack, NewClassNode(nodeID, location, flags, fieldLocals, fieldClassKeywordLoc, fieldConstantPath, fieldInheritanceOperatorLoc, fieldSuperclass, fieldBody, fieldEndKeywordLoc, fieldName))
+		case 27:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readRequiredConstant()
+			fieldNameLoc := buffer.ReadLocation()
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldValue := pop()
+			stack = append(stack, NewClassVariableAndWriteNode(nodeID, location, flags, fieldName, fieldNameLoc, fieldOperatorLoc, fieldValue))
+		case 28:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readRequiredConstant()
+			fieldNameLoc := buffer.ReadLocation()
+			fieldBinaryOperatorLoc := buffer.ReadLocation()
+			fieldBinaryOperator := readRequiredConstant()
+			fieldValue := pop()
+			stack = append(stack, NewClassVariableOperatorWriteNode(nodeID, location, flags, fieldName, fieldNameLoc, fieldBinaryOperatorLoc, fieldValue, fieldBinaryOperator))
+		case 29:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readRequiredConstant()
+			fieldNameLoc := buffer.ReadLocation()
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldValue := pop()
+			stack = append(stack, NewClassVariableOrWriteNode(nodeID, location, flags, fieldName, fieldNameLoc, fieldOperatorLoc, fieldValue))
+		case 30:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readRequiredConstant()
+			stack = append(stack, NewClassVariableReadNode(nodeID, location, flags, fieldName))
+		case 31:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readRequiredConstant()
+			stack = append(stack, NewClassVariableTargetNode(nodeID, location, flags, fieldName))
+		case 32:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readRequiredConstant()
+			fieldNameLoc := buffer.ReadLocation()
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldValue := pop()
+			stack = append(stack, NewClassVariableWriteNode(nodeID, location, flags, fieldName, fieldNameLoc, fieldValue, fieldOperatorLoc))
+		case 33:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readRequiredConstant()
+			fieldNameLoc := buffer.ReadLocation()
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldValue := pop()
+			stack = append(stack, NewConstantAndWriteNode(nodeID, location, flags, fieldName, fieldNameLoc, fieldOperatorLoc, fieldValue))
+		case 34:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readRequiredConstant()
+			fieldNameLoc := buffer.ReadLocation()
+			fieldBinaryOperatorLoc := buffer.ReadLocation()
+			fieldBinaryOperator := readRequiredConstant()
+			fieldValue := pop()
+			stack = append(stack, NewConstantOperatorWriteNode(nodeID, location, flags, fieldName, fieldNameLoc, fieldBinaryOperatorLoc, fieldValue, fieldBinaryOperator))
+		case 35:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readRequiredConstant()
+			fieldNameLoc := buffer.ReadLocation()
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldValue := pop()
+			stack = append(stack, NewConstantOrWriteNode(nodeID, location, flags, fieldName, fieldNameLoc, fieldOperatorLoc, fieldValue))
+		case 36:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldValue := pop()
+			fieldTarget := func() *ConstantPathNode { n, _ := pop().(*ConstantPathNode); return n }()
+			stack = append(stack, NewConstantPathAndWriteNode(nodeID, location, flags, fieldTarget, fieldOperatorLoc, fieldValue))
+		case 37:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readOptionalConstant()
+			fieldDelimiterLoc := buffer.ReadLocation()
+			fieldNameLoc := buffer.ReadLocation()
+			fieldParent := pop()
+			stack = append(stack, NewConstantPathNode(nodeID, location, flags, fieldParent, fieldName, fieldDelimiterLoc, fieldNameLoc))
+		case 38:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldBinaryOperatorLoc := buffer.ReadLocation()
+			fieldBinaryOperator := readRequiredConstant()
+			fieldValue := pop()
+			fieldTarget := func() *ConstantPathNode { n, _ := pop().(*ConstantPathNode); return n }()
+			stack = append(stack, NewConstantPathOperatorWriteNode(nodeID, location, flags, fieldTarget, fieldBinaryOperatorLoc, fieldValue, fieldBinaryOperator))
+		case 39:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldValue := pop()
+			fieldTarget := func() *ConstantPathNode { n, _ := pop().(*ConstantPathNode); return n }()
+			stack = append(stack, NewConstantPathOrWriteNode(nodeID, location, flags, fieldTarget, fieldOperatorLoc, fieldValue))
+		case 40:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readOptionalConstant()
+			fieldDelimiterLoc := buffer.ReadLocation()
+			fieldNameLoc := buffer.ReadLocation()
+			fieldParent := pop()
+			stack = append(stack, NewConstantPathTargetNode(nodeID, location, flags, fieldParent, fieldName, fieldDelimiterLoc, fieldNameLoc))
+		case 41:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldValue := pop()
+			fieldTarget := func() *ConstantPathNode { n, _ := pop().(*ConstantPathNode); return n }()
+			stack = append(stack, NewConstantPathWriteNode(nodeID, location, flags, fieldTarget, fieldOperatorLoc, fieldValue))
+		case 42:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readRequiredConstant()
+			stack = append(stack, NewConstantReadNode(nodeID, location, flags, fieldName))
+		case 43:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readRequiredConstant()
+			stack = append(stack, NewConstantTargetNode(nodeID, location, flags, fieldName))
+		case 44:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readRequiredConstant()
+			fieldNameLoc := buffer.ReadLocation()
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldValue := pop()
+			stack = append(stack, NewConstantWriteNode(nodeID, location, flags, fieldName, fieldNameLoc, fieldValue, fieldOperatorLoc))
+		case 45:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readRequiredConstant()
+			fieldNameLoc := buffer.ReadLocation()
+			fieldLocals := func() []string {
+				count := buffer.ReadVarInt()
+				result := make([]string, count)
+				for i := 0; i < count; i++ {
+					result[i] = readRequiredConstant()
+				}
+				return result
+			}()
+			fieldDefKeywordLoc := buffer.ReadLocation()
+			fieldOperatorLoc := buffer.ReadOptionalLocation()
+			fieldLparenLoc := buffer.ReadOptionalLocation()
+			fieldRparenLoc := buffer.ReadOptionalLocation()
+			fieldEqualLoc := buffer.ReadOptionalLocation()
+			fieldEndKeywordLoc := buffer.ReadOptionalLocation()
+			fieldBody := pop()
+			fieldParameters := func() *ParametersNode { n, _ := pop().(*ParametersNode); return n }()
+			fieldReceiver := pop()
+			stack = append(stack, NewDefNode(nodeID, location, flags, fieldName, fieldNameLoc, fieldReceiver, fieldParameters, fieldBody, fieldLocals, fieldDefKeywordLoc, fieldOperatorLoc, fieldLparenLoc, fieldRparenLoc, fieldEqualLoc, fieldEndKeywordLoc))
+		case 46:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldLparenLoc := buffer.ReadOptionalLocation()
+			fieldRparenLoc := buffer.ReadOptionalLocation()
+			fieldKeywordLoc := buffer.ReadLocation()
+			fieldValue := pop()
+			stack = append(stack, NewDefinedNode(nodeID, location, flags, fieldLparenLoc, fieldValue, fieldRparenLoc, fieldKeywordLoc))
+		case 47:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldElseKeywordLoc := buffer.ReadLocation()
+			fieldEndKeywordLoc := buffer.ReadOptionalLocation()
+			fieldStatements := func() *StatementsNode { n, _ := pop().(*StatementsNode); return n }()
+			stack = append(stack, NewElseNode(nodeID, location, flags, fieldElseKeywordLoc, fieldStatements, fieldEndKeywordLoc))
+		case 48:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldOpeningLoc := buffer.ReadLocation()
+			fieldClosingLoc := buffer.ReadLocation()
+			fieldStatements := func() *StatementsNode { n, _ := pop().(*StatementsNode); return n }()
+			stack = append(stack, NewEmbeddedStatementsNode(nodeID, location, flags, fieldOpeningLoc, fieldStatements, fieldClosingLoc))
+		case 49:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldVariable := pop()
+			stack = append(stack, NewEmbeddedVariableNode(nodeID, location, flags, fieldOperatorLoc, fieldVariable))
+		case 50:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldEnsureKeywordLoc := buffer.ReadLocation()
+			fieldEndKeywordLoc := buffer.ReadLocation()
+			fieldStatements := func() *StatementsNode { n, _ := pop().(*StatementsNode); return n }()
+			stack = append(stack, NewEnsureNode(nodeID, location, flags, fieldEnsureKeywordLoc, fieldStatements, fieldEndKeywordLoc))
+		case 51:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldUnexpected := pop()
+			stack = append(stack, NewErrorRecoveryNode(nodeID, location, flags, fieldUnexpected))
+		case 52:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			stack = append(stack, NewFalseNode(nodeID, location, flags))
+		case 53:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldRequiredsSize := buffer.ReadVarInt()
+			fieldOpeningLoc := buffer.ReadOptionalLocation()
+			fieldClosingLoc := buffer.ReadOptionalLocation()
+			fieldRight := func() *SplatNode { n, _ := pop().(*SplatNode); return n }()
+			fieldRequireds := popList(fieldRequiredsSize)
+			fieldLeft := func() *SplatNode { n, _ := pop().(*SplatNode); return n }()
+			fieldConstant := pop()
+			stack = append(stack, NewFindPatternNode(nodeID, location, flags, fieldConstant, fieldLeft, fieldRequireds, fieldRight, fieldOpeningLoc, fieldClosingLoc))
+		case 54:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldRight := pop()
+			fieldLeft := pop()
+			stack = append(stack, NewFlipFlopNode(nodeID, location, flags, fieldLeft, fieldRight, fieldOperatorLoc))
+		case 55:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldValue := buffer.ReadDouble()
+			stack = append(stack, NewFloatNode(nodeID, location, flags, fieldValue))
+		case 56:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldForKeywordLoc := buffer.ReadLocation()
+			fieldInKeywordLoc := buffer.ReadLocation()
+			fieldDoKeywordLoc := buffer.ReadOptionalLocation()
+			fieldEndKeywordLoc := buffer.ReadLocation()
+			fieldStatements := func() *StatementsNode { n, _ := pop().(*StatementsNode); return n }()
+			fieldCollection := pop()
+			fieldIndex := pop()
+			stack = append(stack, NewForNode(nodeID, location, flags, fieldIndex, fieldCollection, fieldStatements, fieldForKeywordLoc, fieldInKeywordLoc, fieldDoKeywordLoc, fieldEndKeywordLoc))
+		case 57:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			stack = append(stack, NewForwardingArgumentsNode(nodeID, location, flags))
+		case 58:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			stack = append(stack, NewForwardingParameterNode(nodeID, location, flags))
+		case 59:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldKeywordLoc := buffer.ReadLocation()
+			fieldBlock := func() *BlockNode { n, _ := pop().(*BlockNode); return n }()
+			stack = append(stack, NewForwardingSuperNode(nodeID, location, flags, fieldKeywordLoc, fieldBlock))
+		case 60:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readRequiredConstant()
+			fieldNameLoc := buffer.ReadLocation()
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldValue := pop()
+			stack = append(stack, NewGlobalVariableAndWriteNode(nodeID, location, flags, fieldName, fieldNameLoc, fieldOperatorLoc, fieldValue))
+		case 61:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readRequiredConstant()
+			fieldNameLoc := buffer.ReadLocation()
+			fieldBinaryOperatorLoc := buffer.ReadLocation()
+			fieldBinaryOperator := readRequiredConstant()
+			fieldValue := pop()
+			stack = append(stack, NewGlobalVariableOperatorWriteNode(nodeID, location, flags, fieldName, fieldNameLoc, fieldBinaryOperatorLoc, fieldValue, fieldBinaryOperator))
+		case 62:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readRequiredConstant()
+			fieldNameLoc := buffer.ReadLocation()
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldValue := pop()
+			stack = append(stack, NewGlobalVariableOrWriteNode(nodeID, location, flags, fieldName, fieldNameLoc, fieldOperatorLoc, fieldValue))
+		case 63:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readRequiredConstant()
+			stack = append(stack, NewGlobalVariableReadNode(nodeID, location, flags, fieldName))
+		case 64:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readRequiredConstant()
+			stack = append(stack, NewGlobalVariableTargetNode(nodeID, location, flags, fieldName))
+		case 65:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readRequiredConstant()
+			fieldNameLoc := buffer.ReadLocation()
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldValue := pop()
+			stack = append(stack, NewGlobalVariableWriteNode(nodeID, location, flags, fieldName, fieldNameLoc, fieldValue, fieldOperatorLoc))
+		case 66:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldOpeningLoc := buffer.ReadLocation()
+			fieldElementsSize := buffer.ReadVarInt()
+			fieldClosingLoc := buffer.ReadLocation()
+			fieldElements := popList(fieldElementsSize)
+			stack = append(stack, NewHashNode(nodeID, location, flags, fieldOpeningLoc, fieldElements, fieldClosingLoc))
+		case 67:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldElementsSize := buffer.ReadVarInt()
+			fieldOpeningLoc := buffer.ReadOptionalLocation()
+			fieldClosingLoc := buffer.ReadOptionalLocation()
+			fieldRest := pop()
+			fieldElements := popList(fieldElementsSize)
+			fieldConstant := pop()
+			stack = append(stack, NewHashPatternNode(nodeID, location, flags, fieldConstant, fieldElements, fieldRest, fieldOpeningLoc, fieldClosingLoc))
+		case 68:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldIfKeywordLoc := buffer.ReadOptionalLocation()
+			fieldThenKeywordLoc := buffer.ReadOptionalLocation()
+			fieldEndKeywordLoc := buffer.ReadOptionalLocation()
+			fieldSubsequent := pop()
+			fieldStatements := func() *StatementsNode { n, _ := pop().(*StatementsNode); return n }()
+			fieldPredicate := pop()
+			stack = append(stack, NewIfNode(nodeID, location, flags, fieldIfKeywordLoc, fieldPredicate, fieldThenKeywordLoc, fieldStatements, fieldSubsequent, fieldEndKeywordLoc))
+		case 69:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldNumeric := pop()
+			stack = append(stack, NewImaginaryNode(nodeID, location, flags, fieldNumeric))
+		case 70:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldValue := pop()
+			stack = append(stack, NewImplicitNode(nodeID, location, flags, fieldValue))
+		case 71:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			stack = append(stack, NewImplicitRestNode(nodeID, location, flags))
+		case 72:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldInKeywordLoc := buffer.ReadLocation()
+			fieldThenKeywordLoc := buffer.ReadOptionalLocation()
+			fieldStatements := func() *StatementsNode { n, _ := pop().(*StatementsNode); return n }()
+			fieldPattern := pop()
+			stack = append(stack, NewInNode(nodeID, location, flags, fieldPattern, fieldStatements, fieldInKeywordLoc, fieldThenKeywordLoc))
+		case 73:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldCallOperatorLoc := buffer.ReadOptionalLocation()
+			fieldOpeningLoc := buffer.ReadLocation()
+			fieldClosingLoc := buffer.ReadLocation()
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldValue := pop()
+			fieldBlock := func() *BlockArgumentNode { n, _ := pop().(*BlockArgumentNode); return n }()
+			fieldArguments := func() *ArgumentsNode { n, _ := pop().(*ArgumentsNode); return n }()
+			fieldReceiver := pop()
+			stack = append(stack, NewIndexAndWriteNode(nodeID, location, flags, fieldReceiver, fieldCallOperatorLoc, fieldOpeningLoc, fieldArguments, fieldClosingLoc, fieldBlock, fieldOperatorLoc, fieldValue))
+		case 74:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldCallOperatorLoc := buffer.ReadOptionalLocation()
+			fieldOpeningLoc := buffer.ReadLocation()
+			fieldClosingLoc := buffer.ReadLocation()
+			fieldBinaryOperator := readRequiredConstant()
+			fieldBinaryOperatorLoc := buffer.ReadLocation()
+			fieldValue := pop()
+			fieldBlock := func() *BlockArgumentNode { n, _ := pop().(*BlockArgumentNode); return n }()
+			fieldArguments := func() *ArgumentsNode { n, _ := pop().(*ArgumentsNode); return n }()
+			fieldReceiver := pop()
+			stack = append(stack, NewIndexOperatorWriteNode(nodeID, location, flags, fieldReceiver, fieldCallOperatorLoc, fieldOpeningLoc, fieldArguments, fieldClosingLoc, fieldBlock, fieldBinaryOperator, fieldBinaryOperatorLoc, fieldValue))
+		case 75:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldCallOperatorLoc := buffer.ReadOptionalLocation()
+			fieldOpeningLoc := buffer.ReadLocation()
+			fieldClosingLoc := buffer.ReadLocation()
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldValue := pop()
+			fieldBlock := func() *BlockArgumentNode { n, _ := pop().(*BlockArgumentNode); return n }()
+			fieldArguments := func() *ArgumentsNode { n, _ := pop().(*ArgumentsNode); return n }()
+			fieldReceiver := pop()
+			stack = append(stack, NewIndexOrWriteNode(nodeID, location, flags, fieldReceiver, fieldCallOperatorLoc, fieldOpeningLoc, fieldArguments, fieldClosingLoc, fieldBlock, fieldOperatorLoc, fieldValue))
+		case 76:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldOpeningLoc := buffer.ReadLocation()
+			fieldClosingLoc := buffer.ReadLocation()
+			fieldBlock := func() *BlockArgumentNode { n, _ := pop().(*BlockArgumentNode); return n }()
+			fieldArguments := func() *ArgumentsNode { n, _ := pop().(*ArgumentsNode); return n }()
+			fieldReceiver := pop()
+			stack = append(stack, NewIndexTargetNode(nodeID, location, flags, fieldReceiver, fieldOpeningLoc, fieldArguments, fieldClosingLoc, fieldBlock))
+		case 77:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readRequiredConstant()
+			fieldNameLoc := buffer.ReadLocation()
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldValue := pop()
+			stack = append(stack, NewInstanceVariableAndWriteNode(nodeID, location, flags, fieldName, fieldNameLoc, fieldOperatorLoc, fieldValue))
+		case 78:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readRequiredConstant()
+			fieldNameLoc := buffer.ReadLocation()
+			fieldBinaryOperatorLoc := buffer.ReadLocation()
+			fieldBinaryOperator := readRequiredConstant()
+			fieldValue := pop()
+			stack = append(stack, NewInstanceVariableOperatorWriteNode(nodeID, location, flags, fieldName, fieldNameLoc, fieldBinaryOperatorLoc, fieldValue, fieldBinaryOperator))
+		case 79:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readRequiredConstant()
+			fieldNameLoc := buffer.ReadLocation()
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldValue := pop()
+			stack = append(stack, NewInstanceVariableOrWriteNode(nodeID, location, flags, fieldName, fieldNameLoc, fieldOperatorLoc, fieldValue))
+		case 80:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readRequiredConstant()
+			stack = append(stack, NewInstanceVariableReadNode(nodeID, location, flags, fieldName))
+		case 81:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readRequiredConstant()
+			stack = append(stack, NewInstanceVariableTargetNode(nodeID, location, flags, fieldName))
+		case 82:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readRequiredConstant()
+			fieldNameLoc := buffer.ReadLocation()
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldValue := pop()
+			stack = append(stack, NewInstanceVariableWriteNode(nodeID, location, flags, fieldName, fieldNameLoc, fieldValue, fieldOperatorLoc))
+		case 83:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldValue := readInteger()
+			stack = append(stack, NewIntegerNode(nodeID, location, flags, fieldValue))
+		case 84:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldOpeningLoc := buffer.ReadLocation()
+			fieldPartsSize := buffer.ReadVarInt()
+			fieldClosingLoc := buffer.ReadLocation()
+			fieldParts := popList(fieldPartsSize)
+			stack = append(stack, NewInterpolatedMatchLastLineNode(nodeID, location, flags, fieldOpeningLoc, fieldParts, fieldClosingLoc))
+		case 85:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldOpeningLoc := buffer.ReadLocation()
+			fieldPartsSize := buffer.ReadVarInt()
+			fieldClosingLoc := buffer.ReadLocation()
+			fieldParts := popList(fieldPartsSize)
+			stack = append(stack, NewInterpolatedRegularExpressionNode(nodeID, location, flags, fieldOpeningLoc, fieldParts, fieldClosingLoc))
+		case 86:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldOpeningLoc := buffer.ReadOptionalLocation()
+			fieldPartsSize := buffer.ReadVarInt()
+			fieldClosingLoc := buffer.ReadOptionalLocation()
+			fieldParts := popList(fieldPartsSize)
+			stack = append(stack, NewInterpolatedStringNode(nodeID, location, flags, fieldOpeningLoc, fieldParts, fieldClosingLoc))
+		case 87:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldOpeningLoc := buffer.ReadOptionalLocation()
+			fieldPartsSize := buffer.ReadVarInt()
+			fieldClosingLoc := buffer.ReadOptionalLocation()
+			fieldParts := popList(fieldPartsSize)
+			stack = append(stack, NewInterpolatedSymbolNode(nodeID, location, flags, fieldOpeningLoc, fieldParts, fieldClosingLoc))
+		case 88:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldOpeningLoc := buffer.ReadLocation()
+			fieldPartsSize := buffer.ReadVarInt()
+			fieldClosingLoc := buffer.ReadLocation()
+			fieldParts := popList(fieldPartsSize)
+			stack = append(stack, NewInterpolatedXStringNode(nodeID, location, flags, fieldOpeningLoc, fieldParts, fieldClosingLoc))
+		case 89:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			stack = append(stack, NewItLocalVariableReadNode(nodeID, location, flags))
+		case 90:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			stack = append(stack, NewItParametersNode(nodeID, location, flags))
+		case 91:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldElementsSize := buffer.ReadVarInt()
+			fieldElements := popList(fieldElementsSize)
+			stack = append(stack, NewKeywordHashNode(nodeID, location, flags, fieldElements))
+		case 92:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readOptionalConstant()
+			fieldNameLoc := buffer.ReadOptionalLocation()
+			fieldOperatorLoc := buffer.ReadLocation()
+			stack = append(stack, NewKeywordRestParameterNode(nodeID, location, flags, fieldName, fieldNameLoc, fieldOperatorLoc))
+		case 93:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldLocals := func() []string {
+				count := buffer.ReadVarInt()
+				result := make([]string, count)
+				for i := 0; i < count; i++ {
+					result[i] = readRequiredConstant()
+				}
+				return result
+			}()
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldOpeningLoc := buffer.ReadLocation()
+			fieldClosingLoc := buffer.ReadLocation()
+			fieldBody := pop()
+			fieldParameters := pop()
+			stack = append(stack, NewLambdaNode(nodeID, location, flags, fieldLocals, fieldOperatorLoc, fieldOpeningLoc, fieldClosingLoc, fieldParameters, fieldBody))
+		case 94:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldNameLoc := buffer.ReadLocation()
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldName := readRequiredConstant()
+			fieldDepth := uint32(buffer.ReadVarInt())
+			fieldValue := pop()
+			stack = append(stack, NewLocalVariableAndWriteNode(nodeID, location, flags, fieldNameLoc, fieldOperatorLoc, fieldValue, fieldName, fieldDepth))
+		case 95:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldNameLoc := buffer.ReadLocation()
+			fieldBinaryOperatorLoc := buffer.ReadLocation()
+			fieldName := readRequiredConstant()
+			fieldBinaryOperator := readRequiredConstant()
+			fieldDepth := uint32(buffer.ReadVarInt())
+			fieldValue := pop()
+			stack = append(stack, NewLocalVariableOperatorWriteNode(nodeID, location, flags, fieldNameLoc, fieldBinaryOperatorLoc, fieldValue, fieldName, fieldBinaryOperator, fieldDepth))
+		case 96:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldNameLoc := buffer.ReadLocation()
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldName := readRequiredConstant()
+			fieldDepth := uint32(buffer.ReadVarInt())
+			fieldValue := pop()
+			stack = append(stack, NewLocalVariableOrWriteNode(nodeID, location, flags, fieldNameLoc, fieldOperatorLoc, fieldValue, fieldName, fieldDepth))
+		case 97:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readRequiredConstant()
+			fieldDepth := uint32(buffer.ReadVarInt())
+			stack = append(stack, NewLocalVariableReadNode(nodeID, location, flags, fieldName, fieldDepth))
+		case 98:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readRequiredConstant()
+			fieldDepth := uint32(buffer.ReadVarInt())
+			stack = append(stack, NewLocalVariableTargetNode(nodeID, location, flags, fieldName, fieldDepth))
+		case 99:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readRequiredConstant()
+			fieldDepth := uint32(buffer.ReadVarInt())
+			fieldNameLoc := buffer.ReadLocation()
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldValue := pop()
+			stack = append(stack, NewLocalVariableWriteNode(nodeID, location, flags, fieldName, fieldDepth, fieldNameLoc, fieldValue, fieldOperatorLoc))
+		case 100:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldOpeningLoc := buffer.ReadLocation()
+			fieldContentLoc := buffer.ReadLocation()
+			fieldClosingLoc := buffer.ReadLocation()
+			fieldUnescaped := buffer.ReadStringField(flags)
+			stack = append(stack, NewMatchLastLineNode(nodeID, location, flags, fieldOpeningLoc, fieldContentLoc, fieldClosingLoc, fieldUnescaped))
+		case 101:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldKeywordLoc := buffer.ReadLocation()
+			fieldPattern := pop()
+			fieldValue := pop()
+			stack = append(stack, NewMatchPredicateNode(nodeID, location, flags, fieldValue, fieldPattern, fieldKeywordLoc))
+		case 102:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldPattern := pop()
+			fieldValue := pop()
+			stack = append(stack, NewMatchRequiredNode(nodeID, location, flags, fieldValue, fieldPattern, fieldOperatorLoc))
+		case 103:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldTargetsSize := buffer.ReadVarInt()
+			fieldTargets := popList(fieldTargetsSize)
+			fieldCall := func() *CallNode { n, _ := pop().(*CallNode); return n }()
+			stack = append(stack, NewMatchWriteNode(nodeID, location, flags, fieldCall, fieldTargets))
+		case 104:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldLocals := func() []string {
+				count := buffer.ReadVarInt()
+				result := make([]string, count)
+				for i := 0; i < count; i++ {
+					result[i] = readRequiredConstant()
+				}
+				return result
+			}()
+			fieldModuleKeywordLoc := buffer.ReadLocation()
+			fieldEndKeywordLoc := buffer.ReadLocation()
+			fieldName := readRequiredConstant()
+			fieldBody := pop()
+			fieldConstantPath := pop()
+			stack = append(stack, NewModuleNode(nodeID, location, flags, fieldLocals, fieldModuleKeywordLoc, fieldConstantPath, fieldBody, fieldEndKeywordLoc, fieldName))
+		case 105:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldLeftsSize := buffer.ReadVarInt()
+			fieldRightsSize := buffer.ReadVarInt()
+			fieldLparenLoc := buffer.ReadOptionalLocation()
+			fieldRparenLoc := buffer.ReadOptionalLocation()
+			fieldRights := popList(fieldRightsSize)
+			fieldRest := pop()
+			fieldLefts := popList(fieldLeftsSize)
+			stack = append(stack, NewMultiTargetNode(nodeID, location, flags, fieldLefts, fieldRest, fieldRights, fieldLparenLoc, fieldRparenLoc))
+		case 106:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldLeftsSize := buffer.ReadVarInt()
+			fieldRightsSize := buffer.ReadVarInt()
+			fieldLparenLoc := buffer.ReadOptionalLocation()
+			fieldRparenLoc := buffer.ReadOptionalLocation()
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldValue := pop()
+			fieldRights := popList(fieldRightsSize)
+			fieldRest := pop()
+			fieldLefts := popList(fieldLeftsSize)
+			stack = append(stack, NewMultiWriteNode(nodeID, location, flags, fieldLefts, fieldRest, fieldRights, fieldLparenLoc, fieldRparenLoc, fieldOperatorLoc, fieldValue))
+		case 107:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldKeywordLoc := buffer.ReadLocation()
+			fieldArguments := func() *ArgumentsNode { n, _ := pop().(*ArgumentsNode); return n }()
+			stack = append(stack, NewNextNode(nodeID, location, flags, fieldArguments, fieldKeywordLoc))
+		case 108:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			stack = append(stack, NewNilNode(nodeID, location, flags))
+		case 109:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldKeywordLoc := buffer.ReadLocation()
+			stack = append(stack, NewNoBlockParameterNode(nodeID, location, flags, fieldOperatorLoc, fieldKeywordLoc))
+		case 110:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldKeywordLoc := buffer.ReadLocation()
+			stack = append(stack, NewNoKeywordsParameterNode(nodeID, location, flags, fieldOperatorLoc, fieldKeywordLoc))
+		case 111:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldMaximum := buffer.ReadRawByte()
+			stack = append(stack, NewNumberedParametersNode(nodeID, location, flags, fieldMaximum))
+		case 112:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldNumber := uint32(buffer.ReadVarInt())
+			stack = append(stack, NewNumberedReferenceReadNode(nodeID, location, flags, fieldNumber))
+		case 113:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readRequiredConstant()
+			fieldNameLoc := buffer.ReadLocation()
+			fieldValue := pop()
+			stack = append(stack, NewOptionalKeywordParameterNode(nodeID, location, flags, fieldName, fieldNameLoc, fieldValue))
+		case 114:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readRequiredConstant()
+			fieldNameLoc := buffer.ReadLocation()
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldValue := pop()
+			stack = append(stack, NewOptionalParameterNode(nodeID, location, flags, fieldName, fieldNameLoc, fieldOperatorLoc, fieldValue))
+		case 115:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldRight := pop()
+			fieldLeft := pop()
+			stack = append(stack, NewOrNode(nodeID, location, flags, fieldLeft, fieldRight, fieldOperatorLoc))
+		case 116:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldRequiredsSize := buffer.ReadVarInt()
+			fieldOptionalsSize := buffer.ReadVarInt()
+			fieldPostsSize := buffer.ReadVarInt()
+			fieldKeywordsSize := buffer.ReadVarInt()
+			fieldBlock := pop()
+			fieldKeywordRest := pop()
+			fieldKeywords := popList(fieldKeywordsSize)
+			fieldPosts := popList(fieldPostsSize)
+			fieldRest := pop()
+			fieldOptionals := popList(fieldOptionalsSize)
+			fieldRequireds := popList(fieldRequiredsSize)
+			stack = append(stack, NewParametersNode(nodeID, location, flags, fieldRequireds, fieldOptionals, fieldRest, fieldPosts, fieldKeywords, fieldKeywordRest, fieldBlock))
+		case 117:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldOpeningLoc := buffer.ReadLocation()
+			fieldClosingLoc := buffer.ReadLocation()
+			fieldBody := pop()
+			stack = append(stack, NewParenthesesNode(nodeID, location, flags, fieldBody, fieldOpeningLoc, fieldClosingLoc))
+		case 118:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldLparenLoc := buffer.ReadLocation()
+			fieldRparenLoc := buffer.ReadLocation()
+			fieldExpression := pop()
+			stack = append(stack, NewPinnedExpressionNode(nodeID, location, flags, fieldExpression, fieldOperatorLoc, fieldLparenLoc, fieldRparenLoc))
+		case 119:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldVariable := pop()
+			stack = append(stack, NewPinnedVariableNode(nodeID, location, flags, fieldVariable, fieldOperatorLoc))
+		case 120:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldKeywordLoc := buffer.ReadLocation()
+			fieldOpeningLoc := buffer.ReadLocation()
+			fieldClosingLoc := buffer.ReadLocation()
+			fieldStatements := func() *StatementsNode { n, _ := pop().(*StatementsNode); return n }()
+			stack = append(stack, NewPostExecutionNode(nodeID, location, flags, fieldStatements, fieldKeywordLoc, fieldOpeningLoc, fieldClosingLoc))
+		case 121:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldKeywordLoc := buffer.ReadLocation()
+			fieldOpeningLoc := buffer.ReadLocation()
+			fieldClosingLoc := buffer.ReadLocation()
+			fieldStatements := func() *StatementsNode { n, _ := pop().(*StatementsNode); return n }()
+			stack = append(stack, NewPreExecutionNode(nodeID, location, flags, fieldStatements, fieldKeywordLoc, fieldOpeningLoc, fieldClosingLoc))
+		case 122:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldLocals := func() []string {
+				count := buffer.ReadVarInt()
+				result := make([]string, count)
+				for i := 0; i < count; i++ {
+					result[i] = readRequiredConstant()
+				}
+				return result
+			}()
+			fieldStatements := func() *StatementsNode { n, _ := pop().(*StatementsNode); return n }()
+			stack = append(stack, NewProgramNode(nodeID, location, flags, fieldLocals, fieldStatements))
+		case 123:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldRight := pop()
+			fieldLeft := pop()
+			stack = append(stack, NewRangeNode(nodeID, location, flags, fieldLeft, fieldRight, fieldOperatorLoc))
+		case 124:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldNumerator := readInteger()
+			fieldDenominator := readInteger()
+			stack = append(stack, NewRationalNode(nodeID, location, flags, fieldNumerator, fieldDenominator))
+		case 125:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			stack = append(stack, NewRedoNode(nodeID, location, flags))
+		case 126:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldOpeningLoc := buffer.ReadLocation()
+			fieldContentLoc := buffer.ReadLocation()
+			fieldClosingLoc := buffer.ReadLocation()
+			fieldUnescaped := buffer.ReadStringField(flags)
+			stack = append(stack, NewRegularExpressionNode(nodeID, location, flags, fieldOpeningLoc, fieldContentLoc, fieldClosingLoc, fieldUnescaped))
+		case 127:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readRequiredConstant()
+			fieldNameLoc := buffer.ReadLocation()
+			stack = append(stack, NewRequiredKeywordParameterNode(nodeID, location, flags, fieldName, fieldNameLoc))
+		case 128:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readRequiredConstant()
+			stack = append(stack, NewRequiredParameterNode(nodeID, location, flags, fieldName))
+		case 129:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldKeywordLoc := buffer.ReadLocation()
+			fieldRescueExpression := pop()
+			fieldExpression := pop()
+			stack = append(stack, NewRescueModifierNode(nodeID, location, flags, fieldExpression, fieldKeywordLoc, fieldRescueExpression))
+		case 130:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldKeywordLoc := buffer.ReadLocation()
+			fieldExceptionsSize := buffer.ReadVarInt()
+			fieldOperatorLoc := buffer.ReadOptionalLocation()
+			fieldThenKeywordLoc := buffer.ReadOptionalLocation()
+			fieldSubsequent := func() *RescueNode { n, _ := pop().(*RescueNode); return n }()
+			fieldStatements := func() *StatementsNode { n, _ := pop().(*StatementsNode); return n }()
+			fieldReference := pop()
+			fieldExceptions := popList(fieldExceptionsSize)
+			stack = append(stack, NewRescueNode(nodeID, location, flags, fieldKeywordLoc, fieldExceptions, fieldOperatorLoc, fieldReference, fieldThenKeywordLoc, fieldStatements, fieldSubsequent))
+		case 131:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldName := readOptionalConstant()
+			fieldNameLoc := buffer.ReadOptionalLocation()
+			fieldOperatorLoc := buffer.ReadLocation()
+			stack = append(stack, NewRestParameterNode(nodeID, location, flags, fieldName, fieldNameLoc, fieldOperatorLoc))
+		case 132:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			stack = append(stack, NewRetryNode(nodeID, location, flags))
+		case 133:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldKeywordLoc := buffer.ReadLocation()
+			fieldArguments := func() *ArgumentsNode { n, _ := pop().(*ArgumentsNode); return n }()
+			stack = append(stack, NewReturnNode(nodeID, location, flags, fieldKeywordLoc, fieldArguments))
+		case 134:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			stack = append(stack, NewSelfNode(nodeID, location, flags))
+		case 135:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldWrite := pop()
+			stack = append(stack, NewShareableConstantNode(nodeID, location, flags, fieldWrite))
+		case 136:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldLocals := func() []string {
+				count := buffer.ReadVarInt()
+				result := make([]string, count)
+				for i := 0; i < count; i++ {
+					result[i] = readRequiredConstant()
+				}
+				return result
+			}()
+			fieldClassKeywordLoc := buffer.ReadLocation()
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldEndKeywordLoc := buffer.ReadLocation()
+			fieldBody := pop()
+			fieldExpression := pop()
+			stack = append(stack, NewSingletonClassNode(nodeID, location, flags, fieldLocals, fieldClassKeywordLoc, fieldOperatorLoc, fieldExpression, fieldBody, fieldEndKeywordLoc))
+		case 137:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			stack = append(stack, NewSourceEncodingNode(nodeID, location, flags))
+		case 138:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldFilepath := buffer.ReadStringField(flags)
+			stack = append(stack, NewSourceFileNode(nodeID, location, flags, fieldFilepath))
+		case 139:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			stack = append(stack, NewSourceLineNode(nodeID, location, flags))
+		case 140:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldOperatorLoc := buffer.ReadLocation()
+			fieldExpression := pop()
+			stack = append(stack, NewSplatNode(nodeID, location, flags, fieldOperatorLoc, fieldExpression))
+		case 141:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldBodySize := buffer.ReadVarInt()
+			fieldBody := popList(fieldBodySize)
+			stack = append(stack, NewStatementsNode(nodeID, location, flags, fieldBody))
+		case 142:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldOpeningLoc := buffer.ReadOptionalLocation()
+			fieldContentLoc := buffer.ReadLocation()
+			fieldClosingLoc := buffer.ReadOptionalLocation()
+			fieldUnescaped := buffer.ReadStringField(flags)
+			stack = append(stack, NewStringNode(nodeID, location, flags, fieldOpeningLoc, fieldContentLoc, fieldClosingLoc, fieldUnescaped))
+		case 143:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldKeywordLoc := buffer.ReadLocation()
+			fieldLparenLoc := buffer.ReadOptionalLocation()
+			fieldRparenLoc := buffer.ReadOptionalLocation()
+			fieldBlock := pop()
+			fieldArguments := func() *ArgumentsNode { n, _ := pop().(*ArgumentsNode); return n }()
+			stack = append(stack, NewSuperNode(nodeID, location, flags, fieldKeywordLoc, fieldLparenLoc, fieldArguments, fieldRparenLoc, fieldBlock))
+		case 144:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldOpeningLoc := buffer.ReadOptionalLocation()
+			fieldContentLoc := buffer.ReadLocation()
+			fieldClosingLoc := buffer.ReadOptionalLocation()
+			fieldUnescaped := buffer.ReadStringField(flags)
+			stack = append(stack, NewSymbolNode(nodeID, location, flags, fieldOpeningLoc, fieldContentLoc, fieldClosingLoc, fieldUnescaped))
+		case 145:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			stack = append(stack, NewTrueNode(nodeID, location, flags))
+		case 146:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldNamesSize := buffer.ReadVarInt()
+			fieldKeywordLoc := buffer.ReadLocation()
+			fieldNames := popList(fieldNamesSize)
+			stack = append(stack, NewUndefNode(nodeID, location, flags, fieldNames, fieldKeywordLoc))
+		case 147:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldUnlessKeywordLoc := buffer.ReadLocation()
+			fieldThenKeywordLoc := buffer.ReadOptionalLocation()
+			fieldEndKeywordLoc := buffer.ReadOptionalLocation()
+			fieldElseClause := func() *ElseNode { n, _ := pop().(*ElseNode); return n }()
+			fieldStatements := func() *StatementsNode { n, _ := pop().(*StatementsNode); return n }()
+			fieldPredicate := pop()
+			stack = append(stack, NewUnlessNode(nodeID, location, flags, fieldUnlessKeywordLoc, fieldPredicate, fieldThenKeywordLoc, fieldStatements, fieldElseClause, fieldEndKeywordLoc))
+		case 148:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldUntilKeywordLoc := buffer.ReadLocation()
+			fieldDoKeywordLoc := buffer.ReadOptionalLocation()
+			fieldEndKeywordLoc := buffer.ReadOptionalLocation()
+			fieldStatements := func() *StatementsNode { n, _ := pop().(*StatementsNode); return n }()
+			fieldPredicate := pop()
+			stack = append(stack, NewUntilNode(nodeID, location, flags, fieldUntilKeywordLoc, fieldDoKeywordLoc, fieldEndKeywordLoc, fieldPredicate, fieldStatements))
+		case 149:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldWhenKeywordLoc := buffer.ReadLocation()
+			fieldConditionsSize := buffer.ReadVarInt()
+			fieldThenKeywordLoc := buffer.ReadOptionalLocation()
+			fieldStatements := func() *StatementsNode { n, _ := pop().(*StatementsNode); return n }()
+			fieldConditions := popList(fieldConditionsSize)
+			stack = append(stack, NewWhenNode(nodeID, location, flags, fieldWhenKeywordLoc, fieldConditions, fieldThenKeywordLoc, fieldStatements))
+		case 150:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldWhileKeywordLoc := buffer.ReadLocation()
+			fieldDoKeywordLoc := buffer.ReadOptionalLocation()
+			fieldEndKeywordLoc := buffer.ReadOptionalLocation()
+			fieldStatements := func() *StatementsNode { n, _ := pop().(*StatementsNode); return n }()
+			fieldPredicate := pop()
+			stack = append(stack, NewWhileNode(nodeID, location, flags, fieldWhileKeywordLoc, fieldDoKeywordLoc, fieldEndKeywordLoc, fieldPredicate, fieldStatements))
+		case 151:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldOpeningLoc := buffer.ReadLocation()
+			fieldContentLoc := buffer.ReadLocation()
+			fieldClosingLoc := buffer.ReadLocation()
+			fieldUnescaped := buffer.ReadStringField(flags)
+			stack = append(stack, NewXStringNode(nodeID, location, flags, fieldOpeningLoc, fieldContentLoc, fieldClosingLoc, fieldUnescaped))
+		case 152:
+			nodeID := buffer.ReadVarInt()
+			location := buffer.ReadLocation()
+			flags := uint32(buffer.ReadVarInt())
+			fieldKeywordLoc := buffer.ReadLocation()
+			fieldLparenLoc := buffer.ReadOptionalLocation()
+			fieldRparenLoc := buffer.ReadOptionalLocation()
+			fieldArguments := func() *ArgumentsNode { n, _ := pop().(*ArgumentsNode); return n }()
+			stack = append(stack, NewYieldNode(nodeID, location, flags, fieldKeywordLoc, fieldLparenLoc, fieldArguments, fieldRparenLoc))
+		default:
+			panic(fmt.Sprintf("Unknown node type: %d", nodeType))
+		}
 	}
+
+	if buffer.index != constantPoolOffset || len(stack) != 1 {
+		panic("expected the serialized nodes to end at the constant pool with exactly one root")
+	}
+
+	return stack[0]
 }

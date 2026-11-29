@@ -1,8 +1,8 @@
 # go-ruby-prism
 
-[![Go Report Card](https://goreportcard.com/badge/github.com/danielgatis/go-ruby-prism?style=flat-square)](https://goreportcard.com/report/github.com/danielgatis/go-ruby-prism)
+[![Go Report Card](https://goreportcard.com/badge/github.com/jtarchie/go-ruby-prism?style=flat-square)](https://goreportcard.com/report/github.com/jtarchie/go-ruby-prism)
 [![License MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://raw.githubusercontent.com/danielgatis/go-ruby-prism/master/LICENSE)
-[![Go Doc](https://img.shields.io/badge/godoc-reference-blue.svg?style=flat-square)](https://godoc.org/github.com/danielgatis/go-ruby-prism)
+[![Go Doc](https://img.shields.io/badge/godoc-reference-blue.svg?style=flat-square)](https://godoc.org/github.com/jtarchie/go-ruby-prism)
 
 **go-ruby-prism** is a Go library that leverages the [Ruby Prism parser](https://github.com/ruby/prism) compiled to WebAssembly, enabling Ruby code parsing and analysis without the need for CGO bindings. This solution provides native and efficient integration for Ruby code analysis in Go applications.
 
@@ -39,13 +39,13 @@
 ### Installation via go get
 
 ```bash
-go get github.com/danielgatis/go-ruby-prism
+go get github.com/jtarchie/go-ruby-prism
 ```
 
 ### Manual installation
 
 ```bash
-git clone https://github.com/danielgatis/go-ruby-prism.git
+git clone https://github.com/jtarchie/go-ruby-prism.git
 cd go-ruby-prism
 make all
 ```
@@ -54,10 +54,10 @@ make all
 
 `prism.wasm` and the generated parser sources are committed, so using the
 library needs nothing beyond Go. Rebuilding them is only necessary when the
-prism submodule moves:
+prism moves (bump the submodule and the gem pin in `Dockerfile.wasm` together):
 
 ```bash
-make wasm_build   # compiles prism.wasm in Docker; needs Docker, not Ruby
+make wasm_build   # compiles prism.wasm in Docker from the released gem; needs Docker, not Ruby
 make config       # copies config.yml out of the submodule
 make generate     # regenerates the parser sources with the Go generator
 ```
@@ -77,7 +77,7 @@ import (
 	"fmt"
 	"log"
 
-	parser "github.com/danielgatis/go-ruby-prism/parser"
+	parser "github.com/jtarchie/go-ruby-prism/parser"
 )
 
 func main() {
@@ -118,7 +118,7 @@ import (
 	"fmt"
 	"log"
 
-	parser "github.com/danielgatis/go-ruby-prism/parser"
+	parser "github.com/jtarchie/go-ruby-prism/parser"
 )
 
 func main() {
@@ -170,7 +170,7 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/danielgatis/go-ruby-prism/parser"
+	"github.com/jtarchie/go-ruby-prism/parser"
 )
 
 type CodeAnalyzer struct {
@@ -338,6 +338,8 @@ const (
     SyntaxVersionLatest SyntaxVersion = iota  // Latest version
     SyntaxVersionV3_3                         // Ruby 3.3
     SyntaxVersionV3_4                         // Ruby 3.4
+    SyntaxVersionV4_0                         // Ruby 4.0 (and 3.5)
+    SyntaxVersionV4_1                         // Ruby 4.1
 )
 ```
 
@@ -483,7 +485,7 @@ go run example/[example-name]/main.go
 
 ```bash
 # Set up development environment
-git clone https://github.com/danielgatis/go-ruby-prism.git
+git clone https://github.com/jtarchie/go-ruby-prism.git
 cd go-ruby-prism
 make all
 

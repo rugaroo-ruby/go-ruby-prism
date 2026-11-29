@@ -68,6 +68,7 @@ func TestVisitorCoversAllNodes(t *testing.T) {
 		"VisitEmbeddedStatementsNode",
 		"VisitEmbeddedVariableNode",
 		"VisitEnsureNode",
+		"VisitErrorRecoveryNode",
 		"VisitFalseNode",
 		"VisitFindPatternNode",
 		"VisitFlipFlopNode",
@@ -120,12 +121,12 @@ func TestVisitorCoversAllNodes(t *testing.T) {
 		"VisitMatchPredicateNode",
 		"VisitMatchRequiredNode",
 		"VisitMatchWriteNode",
-		"VisitMissingNode",
 		"VisitModuleNode",
 		"VisitMultiTargetNode",
 		"VisitMultiWriteNode",
 		"VisitNextNode",
 		"VisitNilNode",
+		"VisitNoBlockParameterNode",
 		"VisitNoKeywordsParameterNode",
 		"VisitNumberedParametersNode",
 		"VisitNumberedReferenceReadNode",
@@ -518,6 +519,11 @@ func TestChildNodesMatchConfig(t *testing.T) {
 			[]string{},
 		},
 		{
+			"ErrorRecoveryNode",
+			&ErrorRecoveryNode{},
+			[]string{},
+		},
+		{
 			"FalseNode",
 			&FalseNode{},
 			[]string{},
@@ -832,11 +838,6 @@ func TestChildNodesMatchConfig(t *testing.T) {
 			},
 		},
 		{
-			"MissingNode",
-			&MissingNode{},
-			[]string{},
-		},
-		{
 			"ModuleNode",
 			&ModuleNode{},
 			[]string{
@@ -863,6 +864,11 @@ func TestChildNodesMatchConfig(t *testing.T) {
 		{
 			"NilNode",
 			&NilNode{},
+			[]string{},
+		},
+		{
+			"NoBlockParameterNode",
+			&NoBlockParameterNode{},
 			[]string{},
 		},
 		{
@@ -1177,6 +1183,7 @@ func TestAcceptDispatchesToMatchingMethod(t *testing.T) {
 		{"EmbeddedStatementsNode", &EmbeddedStatementsNode{}},
 		{"EmbeddedVariableNode", &EmbeddedVariableNode{}},
 		{"EnsureNode", &EnsureNode{}},
+		{"ErrorRecoveryNode", &ErrorRecoveryNode{}},
 		{"FalseNode", &FalseNode{}},
 		{"FindPatternNode", &FindPatternNode{}},
 		{"FlipFlopNode", &FlipFlopNode{}},
@@ -1229,12 +1236,12 @@ func TestAcceptDispatchesToMatchingMethod(t *testing.T) {
 		{"MatchPredicateNode", &MatchPredicateNode{}},
 		{"MatchRequiredNode", &MatchRequiredNode{}},
 		{"MatchWriteNode", &MatchWriteNode{}},
-		{"MissingNode", &MissingNode{}},
 		{"ModuleNode", &ModuleNode{}},
 		{"MultiTargetNode", &MultiTargetNode{}},
 		{"MultiWriteNode", &MultiWriteNode{}},
 		{"NextNode", &NextNode{}},
 		{"NilNode", &NilNode{}},
+		{"NoBlockParameterNode", &NoBlockParameterNode{}},
 		{"NoKeywordsParameterNode", &NoKeywordsParameterNode{}},
 		{"NumberedParametersNode", &NumberedParametersNode{}},
 		{"NumberedReferenceReadNode", &NumberedReferenceReadNode{}},
@@ -1411,7 +1418,10 @@ func (v *recordingVisitor) VisitEmbeddedStatementsNode(*EmbeddedStatementsNode) 
 func (v *recordingVisitor) VisitEmbeddedVariableNode(*EmbeddedVariableNode) {
 	v.visited = "VisitEmbeddedVariableNode"
 }
-func (v *recordingVisitor) VisitEnsureNode(*EnsureNode)           { v.visited = "VisitEnsureNode" }
+func (v *recordingVisitor) VisitEnsureNode(*EnsureNode) { v.visited = "VisitEnsureNode" }
+func (v *recordingVisitor) VisitErrorRecoveryNode(*ErrorRecoveryNode) {
+	v.visited = "VisitErrorRecoveryNode"
+}
 func (v *recordingVisitor) VisitFalseNode(*FalseNode)             { v.visited = "VisitFalseNode" }
 func (v *recordingVisitor) VisitFindPatternNode(*FindPatternNode) { v.visited = "VisitFindPatternNode" }
 func (v *recordingVisitor) VisitFlipFlopNode(*FlipFlopNode)       { v.visited = "VisitFlipFlopNode" }
@@ -1536,12 +1546,14 @@ func (v *recordingVisitor) VisitMatchRequiredNode(*MatchRequiredNode) {
 	v.visited = "VisitMatchRequiredNode"
 }
 func (v *recordingVisitor) VisitMatchWriteNode(*MatchWriteNode)   { v.visited = "VisitMatchWriteNode" }
-func (v *recordingVisitor) VisitMissingNode(*MissingNode)         { v.visited = "VisitMissingNode" }
 func (v *recordingVisitor) VisitModuleNode(*ModuleNode)           { v.visited = "VisitModuleNode" }
 func (v *recordingVisitor) VisitMultiTargetNode(*MultiTargetNode) { v.visited = "VisitMultiTargetNode" }
 func (v *recordingVisitor) VisitMultiWriteNode(*MultiWriteNode)   { v.visited = "VisitMultiWriteNode" }
 func (v *recordingVisitor) VisitNextNode(*NextNode)               { v.visited = "VisitNextNode" }
 func (v *recordingVisitor) VisitNilNode(*NilNode)                 { v.visited = "VisitNilNode" }
+func (v *recordingVisitor) VisitNoBlockParameterNode(*NoBlockParameterNode) {
+	v.visited = "VisitNoBlockParameterNode"
+}
 func (v *recordingVisitor) VisitNoKeywordsParameterNode(*NoKeywordsParameterNode) {
 	v.visited = "VisitNoKeywordsParameterNode"
 }

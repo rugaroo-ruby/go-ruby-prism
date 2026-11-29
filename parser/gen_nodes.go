@@ -563,19 +563,19 @@ func (n *ArrayNode) ToJSON() map[string]interface{} {
 // Represents an array pattern in pattern matching.
 //
 //	foo in 1, 2
-//	^^^^^^^^^^^
+//	       ^^^^
 //
 //	foo in [1, 2]
-//	^^^^^^^^^^^^^
+//	       ^^^^^^
 //
 //	foo in *bar
-//	^^^^^^^^^^^
+//	       ^^^^
 //
 //	foo in Bar[]
-//	^^^^^^^^^^^^
+//	       ^^^^^
 //
 //	foo in Bar[1, 2, 3]
-//	^^^^^^^^^^^^^^^^^^^
+//	       ^^^^^^^^^^^^
 type ArrayPatternNode struct {
 	NodeID     int      `json:"nodeID"`
 	Location   Location `json:"location"`
@@ -956,7 +956,7 @@ func (n *BeginNode) ToJSON() map[string]interface{} {
 // Represents a block argument using `&`.
 //
 //	bar(&args)
-//	^^^^^^^^^^
+//	    ^^^^^
 type BlockArgumentNode struct {
 	NodeID      int      `json:"nodeID"`
 	Location    Location `json:"location"`
@@ -1931,7 +1931,7 @@ func (n *CallTargetNode) ToJSON() map[string]interface{} {
 // Represents assigning to a local variable in pattern matching.
 //
 //	foo => [bar => baz]
-//	       ^^^^^^^^^^^^
+//	        ^^^^^^^^^^
 type CapturePatternNode struct {
 	NodeID      int      `json:"nodeID"`
 	Location    Location `json:"location"`
@@ -3934,6 +3934,67 @@ func (n *EnsureNode) ToJSON() map[string]interface{} {
 	}
 }
 
+// Represents a node that is either missing or unexpected and results in a syntax error.
+type ErrorRecoveryNode struct {
+	NodeID     int      `json:"nodeID"`
+	Location   Location `json:"location"`
+	flags      uint32
+	Unexpected Node `json:"unexpected"`
+}
+
+// NewErrorRecoveryNode creates a new ErrorRecoveryNode.
+func NewErrorRecoveryNode(nodeID int, location Location, flags uint32, unexpected Node) *ErrorRecoveryNode {
+	return &ErrorRecoveryNode{
+		NodeID:     nodeID,
+		Location:   location,
+		flags:      flags,
+		Unexpected: unexpected,
+	}
+}
+
+// GetLocation returns the location of this node.
+func (n *ErrorRecoveryNode) GetLocation() Location {
+	return n.Location
+}
+
+// GetNodeID returns the node ID of this node.
+func (n *ErrorRecoveryNode) GetNodeID() int {
+	return n.NodeID
+}
+
+// Accept calls the appropriate visit method on the visitor.
+func (n *ErrorRecoveryNode) Accept(visitor Visitor) {
+	visitor.VisitErrorRecoveryNode(n)
+}
+
+// ChildNodes returns all child nodes of the current node.
+func (n *ErrorRecoveryNode) ChildNodes() []Node {
+	nodes := []Node{}
+	if n.Unexpected != nil {
+		nodes = append(nodes, n.Unexpected)
+	}
+	return nodes
+}
+
+// CompactChildNodes returns all non-nil child nodes.
+func (n *ErrorRecoveryNode) CompactChildNodes() []Node {
+	nodes := []Node{}
+	if n.Unexpected != nil {
+		nodes = append(nodes, n.Unexpected)
+	}
+	return nodes
+}
+
+// ToJSON converts the node to a JSON-serializable map.
+func (n *ErrorRecoveryNode) ToJSON() map[string]interface{} {
+	return map[string]interface{}{
+		"type":       "ErrorRecoveryNode",
+		"location":   n.Location,
+		"flags":      n.flags,
+		"unexpected": n.Unexpected,
+	}
+}
+
 // Represents the use of the literal `false` keyword.
 //
 //	false
@@ -4009,13 +4070,13 @@ type FindPatternNode struct {
 	Constant   Node       `json:"constant"`
 	Left       *SplatNode `json:"left"`
 	Requireds  []Node     `json:"requireds"`
-	Right      Node       `json:"right"`
+	Right      *SplatNode `json:"right"`
 	OpeningLoc *Location  `json:"opening_loc"`
 	ClosingLoc *Location  `json:"closing_loc"`
 }
 
 // NewFindPatternNode creates a new FindPatternNode.
-func NewFindPatternNode(nodeID int, location Location, flags uint32, constant Node, left *SplatNode, requireds []Node, right Node, opening_loc *Location, closing_loc *Location) *FindPatternNode {
+func NewFindPatternNode(nodeID int, location Location, flags uint32, constant Node, left *SplatNode, requireds []Node, right *SplatNode, opening_loc *Location, closing_loc *Location) *FindPatternNode {
 	return &FindPatternNode{
 		NodeID:     nodeID,
 		Location:   location,
@@ -4431,19 +4492,21 @@ func (n *ForwardingParameterNode) ToJSON() map[string]interface{} {
 //
 // If it has any other arguments, it would be a `SuperNode` instead.
 type ForwardingSuperNode struct {
-	NodeID   int      `json:"nodeID"`
-	Location Location `json:"location"`
-	flags    uint32
-	Block    *BlockNode `json:"block"`
+	NodeID     int      `json:"nodeID"`
+	Location   Location `json:"location"`
+	flags      uint32
+	KeywordLoc Location   `json:"keyword_loc"`
+	Block      *BlockNode `json:"block"`
 }
 
 // NewForwardingSuperNode creates a new ForwardingSuperNode.
-func NewForwardingSuperNode(nodeID int, location Location, flags uint32, block *BlockNode) *ForwardingSuperNode {
+func NewForwardingSuperNode(nodeID int, location Location, flags uint32, keyword_loc Location, block *BlockNode) *ForwardingSuperNode {
 	return &ForwardingSuperNode{
-		NodeID:   nodeID,
-		Location: location,
-		flags:    flags,
-		Block:    block,
+		NodeID:     nodeID,
+		Location:   location,
+		flags:      flags,
+		KeywordLoc: keyword_loc,
+		Block:      block,
 	}
 }
 
@@ -4483,10 +4546,11 @@ func (n *ForwardingSuperNode) CompactChildNodes() []Node {
 // ToJSON converts the node to a JSON-serializable map.
 func (n *ForwardingSuperNode) ToJSON() map[string]interface{} {
 	return map[string]interface{}{
-		"type":     "ForwardingSuperNode",
-		"location": n.Location,
-		"flags":    n.flags,
-		"block":    n.Block,
+		"type":        "ForwardingSuperNode",
+		"location":    n.Location,
+		"flags":       n.flags,
+		"keyword_loc": n.KeywordLoc,
+		"block":       n.Block,
 	}
 }
 
@@ -5332,25 +5396,25 @@ func (n *ImplicitRestNode) ToJSON() map[string]interface{} {
 //	case a; in b then c end
 //	        ^^^^^^^^^^^
 type InNode struct {
-	NodeID     int      `json:"nodeID"`
-	Location   Location `json:"location"`
-	flags      uint32
-	Pattern    Node            `json:"pattern"`
-	Statements *StatementsNode `json:"statements"`
-	InLoc      Location        `json:"in_loc"`
-	ThenLoc    *Location       `json:"then_loc"`
+	NodeID         int      `json:"nodeID"`
+	Location       Location `json:"location"`
+	flags          uint32
+	Pattern        Node            `json:"pattern"`
+	Statements     *StatementsNode `json:"statements"`
+	InKeywordLoc   Location        `json:"in_keyword_loc"`
+	ThenKeywordLoc *Location       `json:"then_keyword_loc"`
 }
 
 // NewInNode creates a new InNode.
-func NewInNode(nodeID int, location Location, flags uint32, pattern Node, statements *StatementsNode, in_loc Location, then_loc *Location) *InNode {
+func NewInNode(nodeID int, location Location, flags uint32, pattern Node, statements *StatementsNode, in_keyword_loc Location, then_keyword_loc *Location) *InNode {
 	return &InNode{
-		NodeID:     nodeID,
-		Location:   location,
-		flags:      flags,
-		Pattern:    pattern,
-		Statements: statements,
-		InLoc:      in_loc,
-		ThenLoc:    then_loc,
+		NodeID:         nodeID,
+		Location:       location,
+		flags:          flags,
+		Pattern:        pattern,
+		Statements:     statements,
+		InKeywordLoc:   in_keyword_loc,
+		ThenKeywordLoc: then_keyword_loc,
 	}
 }
 
@@ -5392,13 +5456,13 @@ func (n *InNode) CompactChildNodes() []Node {
 // ToJSON converts the node to a JSON-serializable map.
 func (n *InNode) ToJSON() map[string]interface{} {
 	return map[string]interface{}{
-		"type":       "InNode",
-		"location":   n.Location,
-		"flags":      n.flags,
-		"pattern":    n.Pattern,
-		"statements": n.Statements,
-		"in_loc":     n.InLoc,
-		"then_loc":   n.ThenLoc,
+		"type":             "InNode",
+		"location":         n.Location,
+		"flags":            n.flags,
+		"pattern":          n.Pattern,
+		"statements":       n.Statements,
+		"in_keyword_loc":   n.InKeywordLoc,
+		"then_keyword_loc": n.ThenKeywordLoc,
 	}
 }
 
@@ -7670,23 +7734,23 @@ func (n *MatchLastLineNode) ToJSON() map[string]interface{} {
 //	foo in bar
 //	^^^^^^^^^^
 type MatchPredicateNode struct {
-	NodeID      int      `json:"nodeID"`
-	Location    Location `json:"location"`
-	flags       uint32
-	Value       Node     `json:"value"`
-	Pattern     Node     `json:"pattern"`
-	OperatorLoc Location `json:"operator_loc"`
+	NodeID     int      `json:"nodeID"`
+	Location   Location `json:"location"`
+	flags      uint32
+	Value      Node     `json:"value"`
+	Pattern    Node     `json:"pattern"`
+	KeywordLoc Location `json:"keyword_loc"`
 }
 
 // NewMatchPredicateNode creates a new MatchPredicateNode.
-func NewMatchPredicateNode(nodeID int, location Location, flags uint32, value Node, pattern Node, operator_loc Location) *MatchPredicateNode {
+func NewMatchPredicateNode(nodeID int, location Location, flags uint32, value Node, pattern Node, keyword_loc Location) *MatchPredicateNode {
 	return &MatchPredicateNode{
-		NodeID:      nodeID,
-		Location:    location,
-		flags:       flags,
-		Value:       value,
-		Pattern:     pattern,
-		OperatorLoc: operator_loc,
+		NodeID:     nodeID,
+		Location:   location,
+		flags:      flags,
+		Value:      value,
+		Pattern:    pattern,
+		KeywordLoc: keyword_loc,
 	}
 }
 
@@ -7724,12 +7788,12 @@ func (n *MatchPredicateNode) CompactChildNodes() []Node {
 // ToJSON converts the node to a JSON-serializable map.
 func (n *MatchPredicateNode) ToJSON() map[string]interface{} {
 	return map[string]interface{}{
-		"type":         "MatchPredicateNode",
-		"location":     n.Location,
-		"flags":        n.flags,
-		"value":        n.Value,
-		"pattern":      n.Pattern,
-		"operator_loc": n.OperatorLoc,
+		"type":        "MatchPredicateNode",
+		"location":    n.Location,
+		"flags":       n.flags,
+		"value":       n.Value,
+		"pattern":     n.Pattern,
+		"keyword_loc": n.KeywordLoc,
 	}
 }
 
@@ -7863,58 +7927,6 @@ func (n *MatchWriteNode) ToJSON() map[string]interface{} {
 		"flags":    n.flags,
 		"call":     n.Call,
 		"targets":  n.Targets,
-	}
-}
-
-// Represents a node that is missing from the source and results in a syntax error.
-type MissingNode struct {
-	NodeID   int      `json:"nodeID"`
-	Location Location `json:"location"`
-	flags    uint32
-}
-
-// NewMissingNode creates a new MissingNode.
-func NewMissingNode(nodeID int, location Location, flags uint32) *MissingNode {
-	return &MissingNode{
-		NodeID:   nodeID,
-		Location: location,
-		flags:    flags,
-	}
-}
-
-// GetLocation returns the location of this node.
-func (n *MissingNode) GetLocation() Location {
-	return n.Location
-}
-
-// GetNodeID returns the node ID of this node.
-func (n *MissingNode) GetNodeID() int {
-	return n.NodeID
-}
-
-// Accept calls the appropriate visit method on the visitor.
-func (n *MissingNode) Accept(visitor Visitor) {
-	visitor.VisitMissingNode(n)
-}
-
-// ChildNodes returns all child nodes of the current node.
-func (n *MissingNode) ChildNodes() []Node {
-	nodes := []Node{}
-	return nodes
-}
-
-// CompactChildNodes returns all non-nil child nodes.
-func (n *MissingNode) CompactChildNodes() []Node {
-	nodes := []Node{}
-	return nodes
-}
-
-// ToJSON converts the node to a JSON-serializable map.
-func (n *MissingNode) ToJSON() map[string]interface{} {
-	return map[string]interface{}{
-		"type":     "MissingNode",
-		"location": n.Location,
-		"flags":    n.flags,
 	}
 }
 
@@ -8291,6 +8303,68 @@ func (n *NilNode) ToJSON() map[string]interface{} {
 		"type":     "NilNode",
 		"location": n.Location,
 		"flags":    n.flags,
+	}
+}
+
+// Represents the use of `&nil` inside method arguments.
+//
+//	def a(&nil)
+//	      ^^^^
+//	end
+type NoBlockParameterNode struct {
+	NodeID      int      `json:"nodeID"`
+	Location    Location `json:"location"`
+	flags       uint32
+	OperatorLoc Location `json:"operator_loc"`
+	KeywordLoc  Location `json:"keyword_loc"`
+}
+
+// NewNoBlockParameterNode creates a new NoBlockParameterNode.
+func NewNoBlockParameterNode(nodeID int, location Location, flags uint32, operator_loc Location, keyword_loc Location) *NoBlockParameterNode {
+	return &NoBlockParameterNode{
+		NodeID:      nodeID,
+		Location:    location,
+		flags:       flags,
+		OperatorLoc: operator_loc,
+		KeywordLoc:  keyword_loc,
+	}
+}
+
+// GetLocation returns the location of this node.
+func (n *NoBlockParameterNode) GetLocation() Location {
+	return n.Location
+}
+
+// GetNodeID returns the node ID of this node.
+func (n *NoBlockParameterNode) GetNodeID() int {
+	return n.NodeID
+}
+
+// Accept calls the appropriate visit method on the visitor.
+func (n *NoBlockParameterNode) Accept(visitor Visitor) {
+	visitor.VisitNoBlockParameterNode(n)
+}
+
+// ChildNodes returns all child nodes of the current node.
+func (n *NoBlockParameterNode) ChildNodes() []Node {
+	nodes := []Node{}
+	return nodes
+}
+
+// CompactChildNodes returns all non-nil child nodes.
+func (n *NoBlockParameterNode) CompactChildNodes() []Node {
+	nodes := []Node{}
+	return nodes
+}
+
+// ToJSON converts the node to a JSON-serializable map.
+func (n *NoBlockParameterNode) ToJSON() map[string]interface{} {
+	return map[string]interface{}{
+		"type":         "NoBlockParameterNode",
+		"location":     n.Location,
+		"flags":        n.flags,
+		"operator_loc": n.OperatorLoc,
+		"keyword_loc":  n.KeywordLoc,
 	}
 }
 
@@ -8696,17 +8770,17 @@ type ParametersNode struct {
 	NodeID      int      `json:"nodeID"`
 	Location    Location `json:"location"`
 	flags       uint32
-	Requireds   []Node              `json:"requireds"`
-	Optionals   []Node              `json:"optionals"`
-	Rest        Node                `json:"rest"`
-	Posts       []Node              `json:"posts"`
-	Keywords    []Node              `json:"keywords"`
-	KeywordRest Node                `json:"keyword_rest"`
-	Block       *BlockParameterNode `json:"block"`
+	Requireds   []Node `json:"requireds"`
+	Optionals   []Node `json:"optionals"`
+	Rest        Node   `json:"rest"`
+	Posts       []Node `json:"posts"`
+	Keywords    []Node `json:"keywords"`
+	KeywordRest Node   `json:"keyword_rest"`
+	Block       Node   `json:"block"`
 }
 
 // NewParametersNode creates a new ParametersNode.
-func NewParametersNode(nodeID int, location Location, flags uint32, requireds []Node, optionals []Node, rest Node, posts []Node, keywords []Node, keyword_rest Node, block *BlockParameterNode) *ParametersNode {
+func NewParametersNode(nodeID int, location Location, flags uint32, requireds []Node, optionals []Node, rest Node, posts []Node, keywords []Node, keyword_rest Node, block Node) *ParametersNode {
 	return &ParametersNode{
 		NodeID:      nodeID,
 		Location:    location,
@@ -10756,19 +10830,19 @@ type SymbolNode struct {
 	Location   Location `json:"location"`
 	flags      uint32
 	OpeningLoc *Location  `json:"opening_loc"`
-	ValueLoc   *Location  `json:"value_loc"`
+	ContentLoc Location   `json:"content_loc"`
 	ClosingLoc *Location  `json:"closing_loc"`
 	Unescaped  RubyString `json:"unescaped"`
 }
 
 // NewSymbolNode creates a new SymbolNode.
-func NewSymbolNode(nodeID int, location Location, flags uint32, opening_loc *Location, value_loc *Location, closing_loc *Location, unescaped RubyString) *SymbolNode {
+func NewSymbolNode(nodeID int, location Location, flags uint32, opening_loc *Location, content_loc Location, closing_loc *Location, unescaped RubyString) *SymbolNode {
 	return &SymbolNode{
 		NodeID:     nodeID,
 		Location:   location,
 		flags:      flags,
 		OpeningLoc: opening_loc,
-		ValueLoc:   value_loc,
+		ContentLoc: content_loc,
 		ClosingLoc: closing_loc,
 		Unescaped:  unescaped,
 	}
@@ -10823,7 +10897,7 @@ func (n *SymbolNode) ToJSON() map[string]interface{} {
 		"location":    n.Location,
 		"flags":       n.flags,
 		"opening_loc": n.OpeningLoc,
-		"value_loc":   n.ValueLoc,
+		"content_loc": n.ContentLoc,
 		"closing_loc": n.ClosingLoc,
 		"unescaped":   n.Unescaped,
 	}
@@ -10955,29 +11029,29 @@ func (n *UndefNode) ToJSON() map[string]interface{} {
 //	unless foo then bar end
 //	^^^^^^^^^^^^^^^^^^^^^^^
 type UnlessNode struct {
-	NodeID         int      `json:"nodeID"`
-	Location       Location `json:"location"`
-	flags          uint32
-	KeywordLoc     Location        `json:"keyword_loc"`
-	Predicate      Node            `json:"predicate"`
-	ThenKeywordLoc *Location       `json:"then_keyword_loc"`
-	Statements     *StatementsNode `json:"statements"`
-	ElseClause     *ElseNode       `json:"else_clause"`
-	EndKeywordLoc  *Location       `json:"end_keyword_loc"`
+	NodeID           int      `json:"nodeID"`
+	Location         Location `json:"location"`
+	flags            uint32
+	UnlessKeywordLoc Location        `json:"unless_keyword_loc"`
+	Predicate        Node            `json:"predicate"`
+	ThenKeywordLoc   *Location       `json:"then_keyword_loc"`
+	Statements       *StatementsNode `json:"statements"`
+	ElseClause       *ElseNode       `json:"else_clause"`
+	EndKeywordLoc    *Location       `json:"end_keyword_loc"`
 }
 
 // NewUnlessNode creates a new UnlessNode.
-func NewUnlessNode(nodeID int, location Location, flags uint32, keyword_loc Location, predicate Node, then_keyword_loc *Location, statements *StatementsNode, else_clause *ElseNode, end_keyword_loc *Location) *UnlessNode {
+func NewUnlessNode(nodeID int, location Location, flags uint32, unless_keyword_loc Location, predicate Node, then_keyword_loc *Location, statements *StatementsNode, else_clause *ElseNode, end_keyword_loc *Location) *UnlessNode {
 	return &UnlessNode{
-		NodeID:         nodeID,
-		Location:       location,
-		flags:          flags,
-		KeywordLoc:     keyword_loc,
-		Predicate:      predicate,
-		ThenKeywordLoc: then_keyword_loc,
-		Statements:     statements,
-		ElseClause:     else_clause,
-		EndKeywordLoc:  end_keyword_loc,
+		NodeID:           nodeID,
+		Location:         location,
+		flags:            flags,
+		UnlessKeywordLoc: unless_keyword_loc,
+		Predicate:        predicate,
+		ThenKeywordLoc:   then_keyword_loc,
+		Statements:       statements,
+		ElseClause:       else_clause,
+		EndKeywordLoc:    end_keyword_loc,
 	}
 }
 
@@ -11025,15 +11099,15 @@ func (n *UnlessNode) CompactChildNodes() []Node {
 // ToJSON converts the node to a JSON-serializable map.
 func (n *UnlessNode) ToJSON() map[string]interface{} {
 	return map[string]interface{}{
-		"type":             "UnlessNode",
-		"location":         n.Location,
-		"flags":            n.flags,
-		"keyword_loc":      n.KeywordLoc,
-		"predicate":        n.Predicate,
-		"then_keyword_loc": n.ThenKeywordLoc,
-		"statements":       n.Statements,
-		"else_clause":      n.ElseClause,
-		"end_keyword_loc":  n.EndKeywordLoc,
+		"type":               "UnlessNode",
+		"location":           n.Location,
+		"flags":              n.flags,
+		"unless_keyword_loc": n.UnlessKeywordLoc,
+		"predicate":          n.Predicate,
+		"then_keyword_loc":   n.ThenKeywordLoc,
+		"statements":         n.Statements,
+		"else_clause":        n.ElseClause,
+		"end_keyword_loc":    n.EndKeywordLoc,
 	}
 }
 
@@ -11045,27 +11119,27 @@ func (n *UnlessNode) ToJSON() map[string]interface{} {
 //	until foo do bar end
 //	^^^^^^^^^^^^^^^^^^^^
 type UntilNode struct {
-	NodeID       int      `json:"nodeID"`
-	Location     Location `json:"location"`
-	flags        uint32
-	KeywordLoc   Location        `json:"keyword_loc"`
-	DoKeywordLoc *Location       `json:"do_keyword_loc"`
-	ClosingLoc   *Location       `json:"closing_loc"`
-	Predicate    Node            `json:"predicate"`
-	Statements   *StatementsNode `json:"statements"`
+	NodeID          int      `json:"nodeID"`
+	Location        Location `json:"location"`
+	flags           uint32
+	UntilKeywordLoc Location        `json:"until_keyword_loc"`
+	DoKeywordLoc    *Location       `json:"do_keyword_loc"`
+	EndKeywordLoc   *Location       `json:"end_keyword_loc"`
+	Predicate       Node            `json:"predicate"`
+	Statements      *StatementsNode `json:"statements"`
 }
 
 // NewUntilNode creates a new UntilNode.
-func NewUntilNode(nodeID int, location Location, flags uint32, keyword_loc Location, do_keyword_loc *Location, closing_loc *Location, predicate Node, statements *StatementsNode) *UntilNode {
+func NewUntilNode(nodeID int, location Location, flags uint32, until_keyword_loc Location, do_keyword_loc *Location, end_keyword_loc *Location, predicate Node, statements *StatementsNode) *UntilNode {
 	return &UntilNode{
-		NodeID:       nodeID,
-		Location:     location,
-		flags:        flags,
-		KeywordLoc:   keyword_loc,
-		DoKeywordLoc: do_keyword_loc,
-		ClosingLoc:   closing_loc,
-		Predicate:    predicate,
-		Statements:   statements,
+		NodeID:          nodeID,
+		Location:        location,
+		flags:           flags,
+		UntilKeywordLoc: until_keyword_loc,
+		DoKeywordLoc:    do_keyword_loc,
+		EndKeywordLoc:   end_keyword_loc,
+		Predicate:       predicate,
+		Statements:      statements,
 	}
 }
 
@@ -11112,14 +11186,14 @@ func (n *UntilNode) CompactChildNodes() []Node {
 // ToJSON converts the node to a JSON-serializable map.
 func (n *UntilNode) ToJSON() map[string]interface{} {
 	return map[string]interface{}{
-		"type":           "UntilNode",
-		"location":       n.Location,
-		"flags":          n.flags,
-		"keyword_loc":    n.KeywordLoc,
-		"do_keyword_loc": n.DoKeywordLoc,
-		"closing_loc":    n.ClosingLoc,
-		"predicate":      n.Predicate,
-		"statements":     n.Statements,
+		"type":              "UntilNode",
+		"location":          n.Location,
+		"flags":             n.flags,
+		"until_keyword_loc": n.UntilKeywordLoc,
+		"do_keyword_loc":    n.DoKeywordLoc,
+		"end_keyword_loc":   n.EndKeywordLoc,
+		"predicate":         n.Predicate,
+		"statements":        n.Statements,
 	}
 }
 
@@ -11133,19 +11207,19 @@ type WhenNode struct {
 	NodeID         int      `json:"nodeID"`
 	Location       Location `json:"location"`
 	flags          uint32
-	KeywordLoc     Location        `json:"keyword_loc"`
+	WhenKeywordLoc Location        `json:"when_keyword_loc"`
 	Conditions     []Node          `json:"conditions"`
 	ThenKeywordLoc *Location       `json:"then_keyword_loc"`
 	Statements     *StatementsNode `json:"statements"`
 }
 
 // NewWhenNode creates a new WhenNode.
-func NewWhenNode(nodeID int, location Location, flags uint32, keyword_loc Location, conditions []Node, then_keyword_loc *Location, statements *StatementsNode) *WhenNode {
+func NewWhenNode(nodeID int, location Location, flags uint32, when_keyword_loc Location, conditions []Node, then_keyword_loc *Location, statements *StatementsNode) *WhenNode {
 	return &WhenNode{
 		NodeID:         nodeID,
 		Location:       location,
 		flags:          flags,
-		KeywordLoc:     keyword_loc,
+		WhenKeywordLoc: when_keyword_loc,
 		Conditions:     conditions,
 		ThenKeywordLoc: then_keyword_loc,
 		Statements:     statements,
@@ -11193,7 +11267,7 @@ func (n *WhenNode) ToJSON() map[string]interface{} {
 		"type":             "WhenNode",
 		"location":         n.Location,
 		"flags":            n.flags,
-		"keyword_loc":      n.KeywordLoc,
+		"when_keyword_loc": n.WhenKeywordLoc,
 		"conditions":       n.Conditions,
 		"then_keyword_loc": n.ThenKeywordLoc,
 		"statements":       n.Statements,
@@ -11208,27 +11282,27 @@ func (n *WhenNode) ToJSON() map[string]interface{} {
 //	while foo do bar end
 //	^^^^^^^^^^^^^^^^^^^^
 type WhileNode struct {
-	NodeID       int      `json:"nodeID"`
-	Location     Location `json:"location"`
-	flags        uint32
-	KeywordLoc   Location        `json:"keyword_loc"`
-	DoKeywordLoc *Location       `json:"do_keyword_loc"`
-	ClosingLoc   *Location       `json:"closing_loc"`
-	Predicate    Node            `json:"predicate"`
-	Statements   *StatementsNode `json:"statements"`
+	NodeID          int      `json:"nodeID"`
+	Location        Location `json:"location"`
+	flags           uint32
+	WhileKeywordLoc Location        `json:"while_keyword_loc"`
+	DoKeywordLoc    *Location       `json:"do_keyword_loc"`
+	EndKeywordLoc   *Location       `json:"end_keyword_loc"`
+	Predicate       Node            `json:"predicate"`
+	Statements      *StatementsNode `json:"statements"`
 }
 
 // NewWhileNode creates a new WhileNode.
-func NewWhileNode(nodeID int, location Location, flags uint32, keyword_loc Location, do_keyword_loc *Location, closing_loc *Location, predicate Node, statements *StatementsNode) *WhileNode {
+func NewWhileNode(nodeID int, location Location, flags uint32, while_keyword_loc Location, do_keyword_loc *Location, end_keyword_loc *Location, predicate Node, statements *StatementsNode) *WhileNode {
 	return &WhileNode{
-		NodeID:       nodeID,
-		Location:     location,
-		flags:        flags,
-		KeywordLoc:   keyword_loc,
-		DoKeywordLoc: do_keyword_loc,
-		ClosingLoc:   closing_loc,
-		Predicate:    predicate,
-		Statements:   statements,
+		NodeID:          nodeID,
+		Location:        location,
+		flags:           flags,
+		WhileKeywordLoc: while_keyword_loc,
+		DoKeywordLoc:    do_keyword_loc,
+		EndKeywordLoc:   end_keyword_loc,
+		Predicate:       predicate,
+		Statements:      statements,
 	}
 }
 
@@ -11275,14 +11349,14 @@ func (n *WhileNode) CompactChildNodes() []Node {
 // ToJSON converts the node to a JSON-serializable map.
 func (n *WhileNode) ToJSON() map[string]interface{} {
 	return map[string]interface{}{
-		"type":           "WhileNode",
-		"location":       n.Location,
-		"flags":          n.flags,
-		"keyword_loc":    n.KeywordLoc,
-		"do_keyword_loc": n.DoKeywordLoc,
-		"closing_loc":    n.ClosingLoc,
-		"predicate":      n.Predicate,
-		"statements":     n.Statements,
+		"type":              "WhileNode",
+		"location":          n.Location,
+		"flags":             n.flags,
+		"while_keyword_loc": n.WhileKeywordLoc,
+		"do_keyword_loc":    n.DoKeywordLoc,
+		"end_keyword_loc":   n.EndKeywordLoc,
+		"predicate":         n.Predicate,
+		"statements":        n.Statements,
 	}
 }
 

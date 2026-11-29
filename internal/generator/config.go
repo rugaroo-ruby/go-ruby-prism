@@ -352,34 +352,56 @@ func (f Field) GoType() string {
 	}
 }
 
-// NeedsSerializedLength mirrors Node#needs_serialized_length?. Only DefNode
-// emits its serialized length so implementations can skip it for lazy parsing.
-func (n Node) NeedsSerializedLength() bool {
-	return n.Name == "DefNode"
+// IsChild: nodes are serialized post-order, so child subtrees precede the record and come off a stack (Template#child_fields).
+func (f Field) IsChild() bool {
+	return f.Type == "node" || f.Type == "node?" || f.Type == "node[]"
 }
 
-// ReadExpr is the Go expression that deserializes this field inside the
-// generated switch in gen_deserialize.go.
+func (f Field) IsList() bool {
+	return f.Type == "node[]"
+}
+
+func (f Field) Local() string {
+	return "field" + f.GoProp()
+}
+
+// PopExpr: a node of another kind than declared only comes from an invalid tree; it reads as nil instead of panicking.
+func (f Field) PopExpr() string {
+	switch f.Type {
+	case "node", "node?":
+		if f.Kind == "" {
+			return "pop()"
+		}
+
+		return "func() *" + f.Kind + " { n, _ := pop().(*" + f.Kind + "); return n }()"
+	case "node[]":
+		return "popList(" + f.Local() + "Size)"
+	default:
+		panic(fmt.Sprintf("not a child field: %q", f.Type))
+	}
+}
+
+// ChildFieldsReversed is the node's child fields, last first: the order they
+// come off the stack.
+func (n Node) ChildFieldsReversed() []Field {
+	var out []Field
+
+	for i := len(n.Fields) - 1; i >= 0; i-- {
+		if n.Fields[i].IsChild() {
+			out = append(out, n.Fields[i])
+		}
+	}
+
+	return out
+}
+
+// ReadExpr is the Go expression that deserializes a field other than a child
+// field from the node's own record, inside the generated switch in
+// gen_deserialize.go.
 func (f Field) ReadExpr() string {
 	switch f.Type {
-	case "node":
-		if f.Kind == "" {
-			return "readRequiredNode()"
-		}
-
-		return "readRequiredNode().(*" + f.Kind + ")"
-
-	case "node?":
-		if f.Kind == "" {
-			return "func() Node { if n := readOptionalNode(); n != nil { return n }; return nil }()"
-		}
-
-		return "func() *" + f.Kind + " { if n := readOptionalNode(); n != nil { return n.(*" + f.Kind + ") }; return nil }()"
-
 	case "string":
 		return "buffer.ReadStringField(flags)"
-	case "node[]":
-		return "func() []Node { count := buffer.ReadVarInt(); nodes := make([]Node, count); for i := 0; i < count; i++ { nodes[i] = readRequiredNode() }; return nodes }()"
 	case "constant":
 		return "readRequiredConstant()"
 	case "constant?":

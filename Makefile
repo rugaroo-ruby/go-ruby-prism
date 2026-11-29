@@ -1,5 +1,4 @@
 PRISM_SOURCE_DIR := prism
-WASM_IMAGE := prism-wasm
 
 .PHONY: all init_submodules wasm_build config generate format test clean
 
@@ -9,17 +8,14 @@ init_submodules:
 		@echo "Initializing submodules"
 		git submodule update --init --recursive
 
-# Builds prism.wasm inside a container so that neither Ruby nor the WASI SDK
-# has to be installed on the host. prism.wasm is committed, so this only needs
-# to run when the prism submodule moves.
-# The image is a scratch layer holding only prism.wasm, so the module is
-# copied out of a container rather than run out of one.
+# Builds prism.wasm inside a container from the released gem (Dockerfile.wasm),
+# so that neither Ruby nor the WASI SDK has to be installed on the host.
+# prism.wasm is committed, so this only needs to run when prism moves.
+# The last stage is a scratch layer holding only prism.wasm, exported as files:
+# a container cannot be created from an image without a command.
 wasm_build:
 		@echo "Building wasm"
-		docker build -f Dockerfile.wasm -t $(WASM_IMAGE) .
-		$(eval CID := $(shell docker create $(WASM_IMAGE)))
-		docker cp $(CID):/prism.wasm wasm/prism.wasm
-		docker rm -v $(CID) >/dev/null
+		docker build --no-cache -f Dockerfile.wasm --output type=local,dest=wasm .
 		@echo "Wrote wasm/prism.wasm"
 
 # Copies the node definitions out of the pinned submodule. The generator reads
@@ -44,4 +40,4 @@ test:
 clean:
 		@echo "Cleaning up"
 		rm -fr wasm/prism.wasm
-		docker image rm -f $(WASM_IMAGE) 2>/dev/null || true
+
