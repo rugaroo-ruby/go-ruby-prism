@@ -7,7 +7,7 @@ import (
 	"flag"
 	"log"
 
-	"github.com/jtarchie/go-ruby-prism/internal/generator"
+	"github.com/rugaroo-ruby/go-ruby-prism/internal/generator"
 )
 
 func main() {
